@@ -1,9 +1,9 @@
 from datetime import date, timedelta
-import inspect
 import os
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
 
 st.set_page_config(
     page_title="OLIMPO NUTRI",
@@ -101,9 +101,9 @@ st.markdown(
         background-color: #162b1f;
         border: 1px solid rgba(230, 196, 120, 0.28) !important;
         border-radius: 20px !important;
-        padding: 10px 14px;
+        padding: 12px 16px;
         box-shadow: 0 10px 26px rgba(0, 0, 0, 0.28);
-        margin-bottom: 14px;
+        margin-bottom: 16px;
     }
 
     div[data-testid="stVerticalBlockBorderWrapper"] p,
@@ -113,6 +113,26 @@ st.markdown(
     div[data-testid="stVerticalBlockBorderWrapper"] h2,
     div[data-testid="stVerticalBlockBorderWrapper"] h3 {
         color: #f8faf8 !important;
+    }
+
+    [data-testid="stExpander"] {
+        background-color: #162b1f !important;
+        border: 1px solid rgba(230, 196, 120, 0.35) !important;
+        border-radius: 16px !important;
+        color: #f8faf8 !important;
+    }
+    [data-testid="stExpander"] summary,
+    [data-testid="stExpander"] summary p,
+    [data-testid="stExpander"] summary span,
+    [data-testid="stExpander"] div[data-testid="stExpanderDetails"] p,
+    [data-testid="stExpander"] div[data-testid="stExpanderDetails"] span {
+        background-color: transparent !important;
+        color: #f8faf8 !important;
+    }
+    [data-testid="stExpander"] summary:hover,
+    [data-testid="stExpander"] summary:hover p,
+    [data-testid="stExpander"] summary:hover span {
+        color: #e6c478 !important;
     }
 
     .olimpo-brand-kicker {
@@ -260,7 +280,25 @@ st.markdown(
         font-weight: 700;
         padding: 10px 16px;
         border-radius: 14px;
-        margin-top: 12px;
+        margin-top: 14px;
+        margin-bottom: 10px;
+    }
+    .ficha-ej-titulo {
+        font-family: 'Cinzel', Georgia, serif;
+        font-size: 1.25rem;
+        font-weight: 800;
+        color: #e6c478 !important;
+        margin-bottom: 6px;
+    }
+    .ficha-ej-reps {
+        display: inline-block;
+        background-color: rgba(230, 196, 120, 0.14);
+        color: #f3dc9e !important;
+        border: 1px solid rgba(230, 196, 120, 0.35);
+        border-radius: 999px;
+        padding: 4px 12px;
+        font-size: 0.88rem;
+        font-weight: 700;
         margin-bottom: 8px;
     }
     </style>
@@ -268,64 +306,19 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-
-def _recetas_disponibles(momento: str, dieta: str, restricciones: str) -> list:
-    restr_list = [r.strip() for r in restricciones.split(",") if r.strip() and r.strip() != "Ninguna"]
-    candidatas = []
-    try:
-        sig = inspect.signature(filtrar_recetas)
-        params = list(sig.parameters.keys())
-        if len(params) >= 3:
-            res = filtrar_recetas(momento, dieta, restr_list)
-        elif len(params) == 2:
-            res = filtrar_recetas(dieta, restr_list)
-        else:
-            res = filtrar_recetas()
-        if isinstance(res, list):
-            candidatas.extend(res)
-    except Exception:
-        pass
-
-    for rc in st.session_state.recetas_custom:
-        if rc.get("momento", momento).upper() == momento.upper():
-            candidatas.append(rc)
-
-    if not candidatas:
-        candidatas = [
-            {
-                "nombre": f"Plato equilibrado ({momento.title()})",
-                "kcal": 450,
-                "proteina_g": 32,
-                "carbos_g": 45,
-                "grasa_g": 14,
-                "precio": round(st.session_state.presupuesto_num / max(1, st.session_state.comidas_dia_num), 2),
-                "ingredientes": ["Pollo o tofu (150 g)", "Arroz o avena (80 g)", "Verduras frescas (120 g)"],
-                "preparacion": "Cocina la proteína y los carbohidratos al gusto y acompáñalos con vegetales frescos.",
-            }
-        ]
-    return candidatas
-
-
-def _elegir_receta_del_dia(fecha_obj: date, momento: str, dieta: str, restricciones: str) -> dict:
-    pool = _recetas_disponibles(momento, dieta, restricciones)
-    clave_idx = f"idx_{fecha_obj.isoformat()}_{momento}"
-    offset = st.session_state.get(clave_idx, 0)
-    base_pos = (fecha_obj.toordinal() + abs(offset)) % len(pool)
-    return pool[base_pos]
-
-
-def _extraer_ingredientes_escalados(receta: dict, factor: float) -> list:
-    ings = receta.get("ingredientes", [])
-    if not ings:
-        return []
-    try:
-        esc = escalar_ingredientes(ings, factor)
-        if isinstance(esc, list) and esc:
-            return [str(x) for x in esc]
-    except Exception:
-        pass
-    return [f"{str(x)} (x{factor:.1f})" if factor != 1.0 else str(x) for x in ings]
-
+components.html(
+    """
+    <script>
+    try {
+        window.parent.document.documentElement.setAttribute("translate", "no");
+        window.parent.document.documentElement.classList.add("notranslate");
+        window.parent.document.body.setAttribute("translate", "no");
+        window.parent.document.body.classList.add("notranslate");
+    } catch (e) {}
+    </script>
+    """,
+    height=0,
+)
 
 # ==========================================
 # 1. PANTALLA INICIAL: INICIAR SESIÓN / CREAR CUENTA / PLANIFICADOR
@@ -828,6 +821,451 @@ if st.session_state.cajon_menu_abierto:
 seccion = st.session_state.seccion_activa
 momentos_dia = ["DESAYUNO", "ALMUERZO", "CENA", "MERIENDAS"][: max(2, min(4, comidas_dia_u))]
 
+CATALOGO_EJERCICIOS = {
+    "dominadas": {
+        "titulo": "Dominadas",
+        "grupo": "Torso · Tracción vertical",
+        "reps_ref": "4 series · 8–10 reps",
+        "tecnica": "Agarre abierto o supino · Rango completo",
+        "imagen": "assets/ejercicios/dominadas.png",
+        "video": "https://www.youtube.com/watch?v=eGo4IYlbE5g",
+    },
+    "dominadas asistidas": {
+        "titulo": "Dominadas asistidas",
+        "grupo": "Torso · Tracción vertical",
+        "reps_ref": "3 series · 10–12 reps",
+        "tecnica": "Controla el descenso · Escápulas activas",
+        "imagen": "assets/ejercicios/dominadas_asistidas.png",
+        "video": "https://www.youtube.com/watch?v=eGo4IYlbE5g",
+    },
+    "jalón al pecho": {
+        "titulo": "Jalón al pecho",
+        "grupo": "Torso · Tracción vertical",
+        "reps_ref": "4 series · 10–12 reps",
+        "tecnica": "Agarre frontal · Lleva el pecho hacia la barra",
+        "imagen": "assets/ejercicios/jalon_pecho.png",
+        "video": "https://www.youtube.com/watch?v=CAwf7n6Luuc",
+    },
+    "remo con barra": {
+        "titulo": "Remo con barra",
+        "grupo": "Torso · Tracción horizontal",
+        "reps_ref": "4 series · 8–10 reps",
+        "tecnica": "Espalda recta · Tracciona hacia el abdomen",
+        "imagen": "assets/ejercicios/remo_barra.png",
+        "video": "https://www.youtube.com/watch?v=roCP6wCXPqo",
+    },
+    "remo con mancuerna": {
+        "titulo": "Remo con mancuerna",
+        "grupo": "Torso · Tracción horizontal",
+        "reps_ref": "3 series · 10–12 reps c/brazo",
+        "tecnica": "Cada brazo · Apoyo firme y codo atrás",
+        "imagen": "assets/ejercicios/remo_mancuerna.png",
+        "video": "https://www.youtube.com/watch?v=roCP6wCXPqo",
+    },
+    "remo invertido": {
+        "titulo": "Remo invertido",
+        "grupo": "Torso · Tracción horizontal",
+        "reps_ref": "3 series · 10–15 reps",
+        "tecnica": "Cuerpo alineado · Aprieta espalda arriba",
+        "imagen": "assets/ejercicios/remo_invertido.png",
+        "video": "https://www.youtube.com/watch?v=roCP6wCXPqo",
+    },
+    "press de banca": {
+        "titulo": "Press de banca",
+        "grupo": "Torso · Empuje horizontal",
+        "reps_ref": "4 series · 8–10 reps",
+        "tecnica": "Escápulas retraídas · Pies firmes en el suelo",
+        "imagen": "assets/ejercicios/press_banca.png",
+        "video": "https://www.youtube.com/watch?v=rT7DgCr-3pg",
+    },
+    "prensa banca": {
+        "titulo": "Prensa banca",
+        "grupo": "Torso · Empuje horizontal",
+        "reps_ref": "4 series · 8–10 reps",
+        "tecnica": "Escápulas retraídas · Controla el descenso",
+        "imagen": "assets/ejercicios/press_banca.png",
+        "video": "https://www.youtube.com/watch?v=rT7DgCr-3pg",
+    },
+    "flexiones": {
+        "titulo": "Flexiones",
+        "grupo": "Torso · Empuje horizontal",
+        "reps_ref": "3 series · 12–20 reps",
+        "tecnica": "Core firme · Codos a ~45° del torso",
+        "imagen": "assets/ejercicios/flexiones.png",
+        "video": "https://www.youtube.com/watch?v=IODxDxX7oi4",
+    },
+    "press militar": {
+        "titulo": "Press militar",
+        "grupo": "Torso · Empuje vertical",
+        "reps_ref": "4 series · 8–10 reps",
+        "tecnica": "Glúteos y abdomen firmes · Bloqueo arriba",
+        "imagen": "assets/ejercicios/press_militar.png",
+        "video": "https://www.youtube.com/watch?v=2yjwXTZQDDI",
+    },
+    "fondos en paralelas": {
+        "titulo": "Fondos en paralelas",
+        "grupo": "Torso · Empuje",
+        "reps_ref": "3 series · 8–12 reps",
+        "tecnica": "Inclinación controlada · Baja sin perder hombro",
+        "imagen": "assets/ejercicios/fondos.png",
+        "video": "https://www.youtube.com/watch?v=2z8JmcrW-As",
+    },
+    "elevaciones laterales": {
+        "titulo": "Elevaciones laterales",
+        "grupo": "Hombros · Aislamiento",
+        "reps_ref": "3–4 series · 12–15 reps",
+        "tecnica": "Sube hasta la altura del hombro · Sin impulso",
+        "imagen": "assets/ejercicios/elevaciones_laterales.png",
+        "video": "https://www.youtube.com/watch?v=3VcKaXpzqRo",
+    },
+    "curl de bíceps": {
+        "titulo": "Curl de bíceps",
+        "grupo": "Brazos · Bíceps",
+        "reps_ref": "3 series · 10–12 reps",
+        "tecnica": "Codos pegados al torso · Contracción arriba",
+        "imagen": "assets/ejercicios/curl_biceps.png",
+        "video": "https://www.youtube.com/watch?v=ykJmrZ5v0Oo",
+    },
+    "extensión de tríceps": {
+        "titulo": "Extensión de tríceps",
+        "grupo": "Brazos · Tríceps",
+        "reps_ref": "3 series · 10–15 reps",
+        "tecnica": "Codos fijos · Extiende por completo sin balanceo",
+        "imagen": "assets/ejercicios/extension_triceps.png",
+        "video": "https://www.youtube.com/watch?v=2-LAMcpzODU",
+    },
+    "sentadilla": {
+        "titulo": "Sentadilla",
+        "grupo": "Pierna · Cuádriceps",
+        "reps_ref": "4 series · 8–12 reps",
+        "tecnica": "Torso estable · Profundidad cómoda y segura",
+        "imagen": "assets/ejercicios/sentadilla.png",
+        "video": "https://www.youtube.com/watch?v=ultWZbUMPL8",
+    },
+    "sentadilla búlgara": {
+        "titulo": "Sentadilla búlgara",
+        "grupo": "Pierna · Unilateral",
+        "reps_ref": "3 series · 8–10 reps c/pierna",
+        "tecnica": "Paso firme al frente · Rodilla alineada",
+        "imagen": "assets/ejercicios/sentadilla_bulgara.png",
+        "video": "https://www.youtube.com/watch?v=2C-uNgKwPLE",
+    },
+    "prensa de piernas": {
+        "titulo": "Prensa de piernas",
+        "grupo": "Pierna · Cuádriceps",
+        "reps_ref": "4 series · 10–12 reps",
+        "tecnica": "Lumbar pegada al respaldo · No bloquees rodillas",
+        "imagen": "assets/ejercicios/prensa.png",
+        "video": "https://www.youtube.com/watch?v=IZxyjW7MPJQ",
+    },
+    "zancadas": {
+        "titulo": "Zancadas",
+        "grupo": "Pierna · Unilateral",
+        "reps_ref": "3 series · 10–12 reps c/pierna",
+        "tecnica": "Zancada controlada · Impulsa con el talón delantero",
+        "imagen": "assets/ejercicios/zancadas.png",
+        "video": "https://www.youtube.com/watch?v=QOVa5v-Q6mM",
+    },
+    "peso muerto rumano": {
+        "titulo": "Peso muerto rumano",
+        "grupo": "Pierna · Cadena posterior",
+        "reps_ref": "3–4 series · 8–12 reps",
+        "tecnica": "Cadera atrás · Barra/mancuernas pegadas a piernas",
+        "imagen": "assets/ejercicios/peso_muerto_rumano.png",
+        "video": "https://www.youtube.com/watch?v=JCXUYuzwNrM",
+    },
+    "curl femoral": {
+        "titulo": "Curl femoral",
+        "grupo": "Pierna · Isquiotibiales",
+        "reps_ref": "3 series · 10–15 reps",
+        "tecnica": "Movimiento lento · Aprieta isquios al flexionar",
+        "imagen": "assets/ejercicios/curl_femoral.png",
+        "video": "https://www.youtube.com/watch?v=1Tq3QdYUuHs",
+    },
+    "elevación de talones": {
+        "titulo": "Elevación de talones",
+        "grupo": "Pierna · Gemelos",
+        "reps_ref": "4 series · 12–15 reps",
+        "tecnica": "Pausa arriba de 1s · Estiramiento abajo",
+        "imagen": "assets/ejercicios/gemelos.png",
+        "video": "https://www.youtube.com/watch?v=-M4-G8p8fmc",
+    },
+    "plancha abdominal": {
+        "titulo": "Plancha abdominal",
+        "grupo": "Core · Estabilidad",
+        "reps_ref": "3 series · 30–60 seg",
+        "tecnica": "Pelvis neutra · Respira sin arquear la espalda",
+        "imagen": "assets/ejercicios/plancha.png",
+        "video": "https://www.youtube.com/watch?v=ASdvN_XEl_c",
+    },
+    "crunch abdominal": {
+        "titulo": "Crunch abdominal",
+        "grupo": "Core · Flexión",
+        "reps_ref": "3 series · 15–20 reps",
+        "tecnica": "Enrolla el tronco · Sin tirar del cuello",
+        "imagen": "assets/ejercicios/crunch.png",
+        "video": "https://www.youtube.com/watch?v=Xyd_fa5zoEU",
+    },
+}
+
+
+def _resolver_ruta_imagen(ruta: str):
+    if not ruta or not isinstance(ruta, str):
+        return None
+    r = ruta.strip()
+    if not r or r.lower() in ("none", "null", "nan"):
+        return None
+    if r.startswith(("http://", "https://", "data:image/")):
+        return r
+    if os.path.exists(r):
+        return r
+    base, ext = os.path.splitext(r)
+    for alt_ext in (".png", ".jpg", ".jpeg", ".webp", ".pjg"):
+        if alt_ext != ext.lower() and os.path.exists(base + alt_ext):
+            return base + alt_ext
+    return None
+
+
+def _es_url_o_ruta_valida(valor) -> bool:
+    if not valor or not isinstance(valor, str):
+        return False
+    v = valor.strip()
+    if not v or v.lower() in ("none", "null", "nan"):
+        return False
+    if v.startswith(("http://", "https://", "data:image/")):
+        return True
+    return _resolver_ruta_imagen(v) is not None
+
+
+def _extraer_imagen_item(item: dict):
+    if not isinstance(item, dict):
+        return None
+    for clave in ("img", "imagen", "image", "foto", "thumbnail", "url_imagen", "imagen_url"):
+        val = item.get(clave)
+        res = _resolver_ruta_imagen(val)
+        if res:
+            return res
+    return None
+
+
+def _extraer_video_item(item: dict):
+    if not isinstance(item, dict):
+        return None
+    for clave in ("video", "url_video", "video_url", "youtube", "link_video", "url"):
+        val = item.get(clave)
+        if isinstance(val, str):
+            v = val.strip()
+            if v.startswith(("http://", "https://")) and not any(
+                b in v.lower() for b in ("search_query=", "/results?", "google.com/search")
+            ):
+                return v
+    return None
+
+
+def _buscar_en_catalogo(nombre_ej: str):
+    nombre_l = str(nombre_ej).strip().lower()
+    if nombre_l in CATALOGO_EJERCICIOS:
+        return CATALOGO_EJERCICIOS[nombre_l]
+    for clave_ej, cfg in CATALOGO_EJERCICIOS.items():
+        if clave_ej in nombre_l:
+            return cfg
+    for parte in nombre_l.replace("+", "/").split("/"):
+        p_limpia = parte.strip()
+        if not p_limpia:
+            continue
+        if p_limpia in CATALOGO_EJERCICIOS:
+            return CATALOGO_EJERCICIOS[p_limpia]
+        for clave_ej, cfg in CATALOGO_EJERCICIOS.items():
+            if clave_ej in p_limpia:
+                return cfg
+    return None
+
+
+def _media_ejercicio(item: dict, nombre_ej: str):
+    img_url = _extraer_imagen_item(item)
+    vid_url = _extraer_video_item(item)
+    cfg = _buscar_en_catalogo(nombre_ej)
+    if cfg:
+        if not img_url:
+            img_url = _resolver_ruta_imagen(cfg.get("imagen"))
+        if not vid_url and isinstance(cfg.get("video"), str) and cfg["video"].strip().startswith(("http://", "https://")):
+            vid_url = cfg["video"].strip()
+    if not vid_url:
+        vid_url = "https://www.youtube.com/watch?v=rT7DgCr-3pg"
+    return img_url, vid_url, cfg
+
+
+def _extraer_youtube_id(url: str):
+    if not url or not isinstance(url, str):
+        return None
+    u = url.strip()
+    if "v=" in u:
+        return u.split("v=", 1)[1].split("&", 1)[0].strip()
+    if "youtu.be/" in u:
+        return u.split("youtu.be/", 1)[1].split("?", 1)[0].strip()
+    return None
+
+
+def _mostrar_video_seguro(vid_url: str, altura: int = 195):
+    yt_id = _extraer_youtube_id(vid_url)
+    if yt_id:
+        embed_url = f"https://www.youtube-nocookie.com/embed/{yt_id}"
+        components.html(
+            f"""
+            <div style="width:100%;height:{altura}px;border-radius:14px;overflow:hidden;border:1px solid rgba(230,196,120,0.28);background:#0c1811;" translate="no" class="notranslate">
+                <iframe
+                    src="{embed_url}"
+                    style="width:100%;height:100%;border:0;"
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                    allowfullscreen
+                    loading="lazy"
+                ></iframe>
+            </div>
+            """,
+            height=altura + 8,
+        )
+    else:
+        st.link_button("▶️ Abrir video", vid_url)
+
+
+def _formatear_reps_y_detalles(item: dict, nombre_ej: str, cfg: dict | None = None):
+    if cfg is None:
+        cfg = _buscar_en_catalogo(nombre_ej)
+
+    reps_badge = ""
+    extras = []
+
+    if isinstance(item, dict):
+        series = item.get("series_base") or item.get("series")
+        reps = item.get("reps_base") or item.get("reps")
+        peso = item.get("peso_base_kg") or item.get("peso")
+        rpe = item.get("rpe")
+        rm_pct = item.get("1rm_pct")
+        metodo = item.get("metodo")
+
+        if series and reps:
+            reps_badge = f"{series} series · {reps} reps"
+        elif reps:
+            reps_badge = f"{reps} reps"
+        elif series:
+            reps_badge = f"{series} series"
+
+        if peso not in (None, ""):
+            extras.append(f"Carga base: **{peso} kg**")
+        if metodo not in (None, ""):
+            extras.append(f"Método: {metodo}")
+        if rpe not in (None, ""):
+            extras.append(f"RPE {rpe}")
+        if rm_pct not in (None, ""):
+            extras.append(f"{rm_pct}% 1RM")
+
+        claves_omitir = {
+            "ejercicio",
+            "nombre",
+            "img",
+            "imagen",
+            "image",
+            "foto",
+            "thumbnail",
+            "url_imagen",
+            "imagen_url",
+            "video",
+            "url_video",
+            "video_url",
+            "youtube",
+            "link_video",
+            "url",
+            "series_base",
+            "series",
+            "reps_base",
+            "reps",
+            "peso_base_kg",
+            "peso",
+            "rpe",
+            "1rm_pct",
+            "metodo",
+        }
+        for k, v in item.items():
+            if k not in claves_omitir and v not in (None, ""):
+                extras.append(f"{k}: {v}")
+
+    if not reps_badge and cfg and cfg.get("reps_ref"):
+        reps_badge = cfg["reps_ref"]
+    if cfg and cfg.get("tecnica"):
+        extras.append(cfg["tecnica"])
+
+    return reps_badge, extras
+
+
+def _renderizar_ficha_ejercicio(
+    nombre_ej: str,
+    img_ej,
+    vid_ej,
+    reps_badge: str = "",
+    extras: list | None = None,
+    grupo_txt: str | None = None,
+    clave_unica: str = "ej",
+):
+    with st.container(border=True):
+        col_izq, col_der = st.columns([0.62, 0.38])
+
+        with col_izq:
+            st.markdown(f"<div class='ficha-ej-titulo notranslate' translate='no'>{nombre_ej}</div>", unsafe_allow_html=True)
+            if grupo_txt:
+                st.caption(grupo_txt)
+            if reps_badge:
+                st.markdown(f"<div class='ficha-ej-reps notranslate' translate='no'>🔁 {reps_badge}</div>", unsafe_allow_html=True)
+            if extras:
+                st.markdown("  ·  ".join(extras))
+            if img_ej:
+                st.image(img_ej, width=130)
+
+        with col_der:
+            if vid_ej:
+                _mostrar_video_seguro(vid_ej, altura=195)
+
+
+def _obtener_recetas(momento: str) -> list:
+    restr_lista = [r.strip() for r in restr_u.split(",") if r.strip() and r.strip() != "Ninguna"]
+    recetas = []
+    try:
+        res = filtrar_recetas(momento, dieta_u, restr_lista)
+        if isinstance(res, list):
+            recetas.extend(res)
+    except Exception:
+        try:
+            res = filtrar_recetas()
+            if isinstance(res, list):
+                recetas.extend(res)
+        except Exception:
+            pass
+    for rc in st.session_state.recetas_custom:
+        if str(rc.get("momento", momento)).upper() == momento.upper():
+            recetas.append(rc)
+    if not recetas:
+        recetas = [
+            {
+                "nombre": f"Opción {momento.title()}",
+                "kcal": round(kcal_meta / max(1, len(momentos_dia))),
+                "proteina_g": round(prot_meta / max(1, len(momentos_dia))),
+                "carbos_g": round(carb_meta / max(1, len(momentos_dia))),
+                "grasa_g": round(gras_meta / max(1, len(momentos_dia))),
+                "precio": round(pres_u / max(1, len(momentos_dia)), 2),
+                "ingredientes": ["Proteína base (150 g)", "Carbohidrato base (80 g)", "Vegetales (100 g)"],
+                "preparacion": "Prepara al gusto respetando tus restricciones.",
+            }
+        ]
+    return recetas
+
+
+def _receta_actual(fecha_obj: date, momento: str) -> dict:
+    pool = _obtener_recetas(momento)
+    idx_key = f"idx_{fecha_obj.isoformat()}_{momento}"
+    pos = (fecha_obj.toordinal() + abs(int(st.session_state.get(idx_key, 0)))) % len(pool)
+    return pool[pos]
+
+
+# --- INICIO ---
 if seccion == "Inicio":
     with st.container():
         st.markdown("<span class='marcador-banner-verde'></span>", unsafe_allow_html=True)
@@ -845,16 +1283,18 @@ if seccion == "Inicio":
                 unsafe_allow_html=True,
             )
         with b_der:
-            fecha_nueva = st.date_input("Fecha del plan", value=st.session_state.fecha_sel, key="fecha_inicio_input")
-            if fecha_nueva != st.session_state.fecha_sel:
-                st.session_state.fecha_sel = fecha_nueva
+            f_sel = st.date_input("Fecha", value=st.session_state.fecha_sel, key="inicio_fecha")
+            if f_sel != st.session_state.fecha_sel:
+                st.session_state.fecha_sel = f_sel
                 st.rerun()
-            pasos_val = st.number_input("Pasos hoy", min_value=0, max_value=50000, value=int(st.session_state.pasos_hoy), step=500)
-            st.session_state.pasos_hoy = int(pasos_val)
+            pasos_n = st.number_input(
+                "Pasos hoy", min_value=0, max_value=60000, value=int(st.session_state.pasos_hoy), step=500, key="inicio_pasos"
+            )
+            st.session_state.pasos_hoy = int(pasos_n)
 
     if st.session_state.ver_macros_user or st.session_state.creador_ok:
         m1, m2, m3, m4 = st.columns(4)
-        for col_m, etiq, val_txt in [
+        for col_m, titulo_m, valor_m in [
             (m1, "🥩 Proteína", f"{prot_meta} g"),
             (m2, "🥑 Grasas", f"{gras_meta} g"),
             (m3, "🍚 Carbohidratos", f"{carb_meta} g"),
@@ -862,255 +1302,330 @@ if seccion == "Inicio":
         ]:
             with col_m:
                 st.markdown(
-                    f"<div class='macro-mini-card'><div style='font-size:0.82rem;color:#d1ddd6;'>{etiq}</div>"
-                    f"<div style='font-size:1.35rem;font-weight:800;color:#e6c478;margin-top:4px;'>{val_txt}</div></div>",
+                    f"<div class='macro-mini-card'><div style='font-size:0.82rem;color:#d1ddd6;'>{titulo_m}</div>"
+                    f"<div style='font-size:1.35rem;font-weight:800;color:#e6c478;margin-top:4px;'>{valor_m}</div></div>",
                     unsafe_allow_html=True,
                 )
         st.write("")
 
-    st.markdown("<div class='cat-header-verde'>🍽️ Comidas sugeridas para hoy</div>", unsafe_allow_html=True)
-    clave_dia = st.session_state.fecha_sel.isoformat()
-    reg_hoy = st.session_state.comidas_registradas.get(clave_dia, [])
+    st.markdown("<div class='cat-header-verde'>🍽️ Comidas del día</div>", unsafe_allow_html=True)
+    dia_iso = st.session_state.fecha_sel.isoformat()
+    marcas_hoy = st.session_state.comidas_registradas.get(dia_iso, [])
 
     for mom in momentos_dia:
-        rec = _elegir_receta_del_dia(st.session_state.fecha_sel, mom, dieta_u, restr_u)
-        nombre_rec = rec.get("nombre", mom.title())
-        kcal_rec = rec.get("kcal", round(kcal_meta / len(momentos_dia)))
-        precio_rec = rec.get("precio", round(pres_u / len(momentos_dia), 2))
-        ya_marcada = f"{mom}: {nombre_rec}" in reg_hoy
+        rec = _receta_actual(st.session_state.fecha_sel, mom)
+        nom_r = rec.get("nombre", mom.title())
+        kcal_r = rec.get("kcal", round(kcal_meta / len(momentos_dia)))
+        precio_r = rec.get("precio", round(pres_u / len(momentos_dia), 2))
+        etiqueta_r = f"{mom}: {nom_r}"
+        hecha = etiqueta_r in marcas_hoy
+        img_r = _extraer_imagen_item(rec)
+        vid_r = _extraer_video_item(rec)
 
         with st.container(border=True):
-            r1, r2 = st.columns([0.78, 0.22])
-            with r1:
-                st.markdown(f"**{mom}** · {nombre_rec}")
-                st.caption(f"🔥 {kcal_rec} kcal  ·  💵 ${float(precio_rec):.2f}")
-                ings_txt = ", ".join(rec.get("ingredientes", []))
-                if ings_txt:
-                    st.write(f"**Ingredientes:** {ings_txt}")
+            if img_r:
+                c_img, c_txt, c_btn = st.columns([0.24, 0.56, 0.20])
+                with c_img:
+                    st.image(img_r, use_container_width=True)
+            else:
+                c_txt, c_btn = st.columns([0.80, 0.20])
+
+            with c_txt:
+                st.markdown(f"**{mom} · {nom_r}**")
+                st.caption(f"🔥 {kcal_r} kcal  ·  💵 ${float(precio_r):.2f}")
+                if rec.get("ingredientes"):
+                    st.write("**Ingredientes:** " + ", ".join([str(x) for x in rec["ingredientes"]]))
                 if rec.get("preparacion"):
                     st.write(f"**Preparación:** {rec['preparacion']}")
-            with r2:
+                if vid_r:
+                    _mostrar_video_seguro(vid_r, altura=180)
+
+            with c_btn:
                 if st.button(
-                    "✅ Completada" if ya_marcada else "Marcar comida",
-                    type="primary" if ya_marcada else "secondary",
+                    "✅ Lista" if hecha else "Marcar",
+                    type="primary" if hecha else "secondary",
                     use_container_width=True,
-                    key=f"chk_{clave_dia}_{mom}",
+                    key=f"marcar_{dia_iso}_{mom}",
                 ):
-                    etiqueta_c = f"{mom}: {nombre_rec}"
-                    actuales = list(st.session_state.comidas_registradas.get(clave_dia, []))
-                    if etiqueta_c in actuales:
-                        actuales.remove(etiqueta_c)
+                    lista_dia = list(st.session_state.comidas_registradas.get(dia_iso, []))
+                    if etiqueta_r in lista_dia:
+                        lista_dia.remove(etiqueta_r)
                     else:
-                        actuales.append(etiqueta_c)
-                    st.session_state.comidas_registradas[clave_dia] = actuales
+                        lista_dia.append(etiqueta_r)
+                    st.session_state.comidas_registradas[dia_iso] = lista_dia
                     st.rerun()
 
+# --- MENÚ SEMANAL ---
 elif seccion == "Menú semanal":
     st.markdown("<div class='titulo-hoy'>Menú semanal</div>", unsafe_allow_html=True)
-    st.caption(f"Dieta: {dieta_u} · Estrategia: {est_mac_u} · Restricciones: {restr_u}")
+    s_col1, s_col2 = st.columns([0.5, 0.5])
+    lunes = st.session_state.fecha_sel - timedelta(days=st.session_state.fecha_sel.weekday())
+    nombres_d = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
+    mapa_dias = {
+        f"{nombres_d[i]} ({(lunes + timedelta(days=i)).strftime('%d/%m')})": lunes + timedelta(days=i)
+        for i in range(7)
+    }
+    with s_col1:
+        dia_lbl = st.selectbox("Día", list(mapa_dias.keys()), index=st.session_state.fecha_sel.weekday(), key="menu_sem_dia")
+        fecha_m = mapa_dias[dia_lbl]
+    with s_col2:
+        porcion_f = st.slider("Factor de porción", min_value=0.5, max_value=2.0, value=1.0, step=0.25, key="menu_sem_porcion")
 
-    c_sem1, c_sem2 = st.columns([0.45, 0.55])
-    with c_sem1:
-        factor_porcion = st.slider("Ajuste de porciones", min_value=0.5, max_value=2.0, value=1.0, step=0.25)
-    with c_sem2:
-        lunes_base = st.session_state.fecha_sel - timedelta(days=st.session_state.fecha_sel.weekday())
-        dias_nombres = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
-        opciones_dias = {
-            f"{dias_nombres[idx]} ({(lunes_base + timedelta(days=idx)).strftime('%d/%m')})": lunes_base + timedelta(days=idx)
-            for idx in range(7)
-        }
-        dia_elegido_lbl = st.selectbox("Día de la semana", list(opciones_dias.keys()), index=st.session_state.fecha_sel.weekday())
-        fecha_menu = opciones_dias[dia_elegido_lbl]
-
-    ingredientes_acumulados = []
+    ings_dia = []
     for mom in momentos_dia:
-        rec = _elegir_receta_del_dia(fecha_menu, mom, dieta_u, restr_u)
-        ings_esc = _extraer_ingredientes_escalados(rec, factor_porcion)
-        ingredientes_acumulados.extend(ings_esc)
+        rec = _receta_actual(fecha_m, mom)
+        base_ings = [str(x) for x in rec.get("ingredientes", [])]
+        try:
+            esc_ings = escalar_ingredientes(base_ings, porcion_f)
+            if not isinstance(esc_ings, list):
+                esc_ings = base_ings
+        except Exception:
+            esc_ings = [f"{x} (x{porcion_f:.2f})" if porcion_f != 1.0 else x for x in base_ings]
+        ings_dia.extend([str(x) for x in esc_ings])
+        img_m = _extraer_imagen_item(rec)
+        vid_m = _extraer_video_item(rec)
 
         with st.container(border=True):
-            st.markdown(f"**{mom} · {rec.get('nombre', mom.title())}**")
-            st.caption(
-                f"🔥 {round(float(rec.get('kcal', 400)) * factor_porcion)} kcal  ·  "
-                f"🥩 {round(float(rec.get('proteina_g', 25)) * factor_porcion)}g P  ·  "
-                f"🍚 {round(float(rec.get('carbos_g', 40)) * factor_porcion)}g C  ·  "
-                f"🥑 {round(float(rec.get('grasa_g', 12)) * factor_porcion)}g G"
-            )
-            if ings_esc:
-                st.write("**Ingredientes:** " + ", ".join(ings_esc))
-            if rec.get("preparacion"):
-                st.write(f"**Preparación:** {rec['preparacion']}")
-
-    st.write("")
-    if st.button("🛒 Enviar ingredientes de este día a Lista de la compra", type="primary"):
-        try:
-            consolidada = consolidar_lista_compras(ingredientes_acumulados)
-            if isinstance(consolidada, list):
-                st.session_state.lista_compra = consolidada
+            if img_m:
+                m_img, m_body = st.columns([0.24, 0.76])
+                with m_img:
+                    st.image(img_m, use_container_width=True)
+                with m_body:
+                    st.markdown(f"**{mom} · {rec.get('nombre', mom.title())}**")
+                    st.caption(
+                        f"🔥 {round(float(rec.get('kcal', 400)) * porcion_f)} kcal  ·  "
+                        f"🥩 {round(float(rec.get('proteina_g', 25)) * porcion_f)}g P  ·  "
+                        f"🍚 {round(float(rec.get('carbos_g', 40)) * porcion_f)}g C  ·  "
+                        f"🥑 {round(float(rec.get('grasa_g', 12)) * porcion_f)}g G"
+                    )
+                    if esc_ings:
+                        st.write("**Ingredientes:** " + ", ".join([str(x) for x in esc_ings]))
+                    if rec.get("preparacion"):
+                        st.write(f"**Preparación:** {rec['preparacion']}")
+                    if vid_m:
+                        _mostrar_video_seguro(vid_m, altura=180)
             else:
-                st.session_state.lista_compra = list(dict.fromkeys(ingredientes_acumulados))
-        except Exception:
-            st.session_state.lista_compra = list(dict.fromkeys(ingredientes_acumulados))
+                st.markdown(f"**{mom} · {rec.get('nombre', mom.title())}**")
+                st.caption(
+                    f"🔥 {round(float(rec.get('kcal', 400)) * porcion_f)} kcal  ·  "
+                    f"🥩 {round(float(rec.get('proteina_g', 25)) * porcion_f)}g P  ·  "
+                    f"🍚 {round(float(rec.get('carbos_g', 40)) * porcion_f)}g C  ·  "
+                    f"🥑 {round(float(rec.get('grasa_g', 12)) * porcion_f)}g G"
+                )
+                if esc_ings:
+                    st.write("**Ingredientes:** " + ", ".join([str(x) for x in esc_ings]))
+                if rec.get("preparacion"):
+                    st.write(f"**Preparación:** {rec['preparacion']}")
+                if vid_m:
+                    _mostrar_video_seguro(vid_m, altura=180)
 
+    if st.button("🛒 Pasar ingredientes a Lista de la compra", type="primary", key="btn_pasar_lista"):
+        try:
+            cons = consolidar_lista_compras(ings_dia)
+            st.session_state.lista_compra = cons if isinstance(cons, list) else list(dict.fromkeys(ings_dia))
+        except Exception:
+            st.session_state.lista_compra = list(dict.fromkeys(ings_dia))
         if st.session_state.gmail_activo:
             guardar_lista_gmail(st.session_state.gmail_activo, st.session_state.lista_compra)
-        st.success("Lista de la compra actualizada.")
+        st.success("Ingredientes añadidos a la lista de la compra.")
 
+# --- ENTRENAMIENTOS ---
 elif seccion == "Entrenamientos":
     st.markdown("<div class='titulo-hoy'>Entrenamientos</div>", unsafe_allow_html=True)
-
-    r_col1, r_col2, r_col3 = st.columns([0.5, 0.25, 0.25])
-    rutinas_keys = list(RUTINAS_DB.keys()) if RUTINAS_DB else ["Fuerza Gimnasio · Torso/Pierna (4 días)"]
-    idx_rut = rutinas_keys.index(st.session_state.rutina_activa) if st.session_state.rutina_activa in rutinas_keys else 0
-    with r_col1:
-        rut_sel = st.selectbox("Rutina activa", rutinas_keys, index=idx_rut)
-        st.session_state.rutina_activa = rut_sel
-    with r_col2:
-        sem_sel = st.number_input("Semana del ciclo", min_value=1, max_value=12, value=int(st.session_state.semana_entreno), step=1)
-        st.session_state.semana_entreno = int(sem_sel)
-    with r_col3:
+    e1, e2, e3 = st.columns([0.5, 0.25, 0.25])
+    lista_rutinas = list(RUTINAS_DB.keys()) if RUTINAS_DB else ["Rutina general"]
+    idx_r = lista_rutinas.index(st.session_state.rutina_activa) if st.session_state.rutina_activa in lista_rutinas else 0
+    with e1:
+        rut_elegida = st.selectbox("Rutina", lista_rutinas, index=idx_r, key="ent_rutina")
+        st.session_state.rutina_activa = rut_elegida
+    with e2:
+        sem_elegida = st.number_input(
+            "Semana", min_value=1, max_value=12, value=int(st.session_state.semana_entreno), step=1, key="ent_semana"
+        )
+        st.session_state.semana_entreno = int(sem_elegida)
+    with e3:
         st.write("")
         st.write("")
-        deload_sel = st.checkbox("Modo descarga (deload)", value=bool(st.session_state.modo_deload))
-        st.session_state.modo_deload = deload_sel
+        deload_act = st.checkbox("Deload", value=bool(st.session_state.modo_deload), key="ent_deload")
+        st.session_state.modo_deload = deload_act
 
     try:
-        prescripcion = calcular_prescripcion_ejercicio(
-            rutina=rut_sel,
-            semana=st.session_state.semana_entreno,
-            deload=st.session_state.modo_deload,
-            objetivo=obj_u,
-        )
-    except TypeError:
-        try:
-            prescripcion = calcular_prescripcion_ejercicio(rut_sel, st.session_state.semana_entreno, st.session_state.modo_deload)
-        except Exception:
-            prescripcion = RUTINAS_DB.get(rut_sel, {})
+        plan_ej = calcular_prescripcion_ejercicio(rut_elegida, st.session_state.semana_entreno, st.session_state.modo_deload)
+    except Exception:
+        plan_ej = RUTINAS_DB.get(rut_elegida, {})
 
-    if isinstance(prescripcion, dict) and prescripcion:
-        for bloque_titulo, ejercicios in prescripcion.items():
-            st.markdown(f"<div class='cat-header-verde'>🏋️ {bloque_titulo}</div>", unsafe_allow_html=True)
-            if isinstance(ejercicios, list):
-                for ej in ejercicios:
-                    with st.container(border=True):
-                        if isinstance(ej, dict):
-                            st.markdown(f"**{ej.get('ejercicio', ej.get('nombre', 'Ejercicio'))}**")
-                            detalle = " · ".join(
-                                [
-                                    f"{k}: {v}"
-                                    for k, v in ej.items()
-                                    if k not in ("ejercicio", "nombre") and v not in (None, "")
-                                ]
+    claves_ocultas_ej = (
+        "ejercicio",
+        "nombre",
+        "img",
+        "imagen",
+        "image",
+        "foto",
+        "thumbnail",
+        "url_imagen",
+        "imagen_url",
+        "video",
+        "url_video",
+        "video_url",
+        "youtube",
+        "link_video",
+        "url",
+    )
+
+    if isinstance(plan_ej, dict) and plan_ej:
+        for grupo, items in plan_ej.items():
+            if str(grupo).lower() in claves_ocultas_ej:
+                continue
+            st.markdown(f"<div class='cat-header-verde'>🏋️ {grupo}</div>", unsafe_allow_html=True)
+
+            if isinstance(items, list):
+                for idx_ej, item in enumerate(items):
+                    if isinstance(item, dict):
+                        nombre_ej = item.get("ejercicio") or item.get("nombre") or "Ejercicio"
+                        img_ej, vid_ej, cfg_ej = _media_ejercicio(item, nombre_ej)
+                        reps_badge, extras = _formatear_reps_y_detalles(item, nombre_ej, cfg_ej)
+                        _renderizar_ficha_ejercicio(
+                            nombre_ej,
+                            img_ej,
+                            vid_ej,
+                            reps_badge=reps_badge,
+                            extras=extras,
+                            clave_unica=f"rut_{grupo}_{idx_ej}_{nombre_ej}",
+                        )
+                    else:
+                        texto_item = str(item)
+                        if not _es_url_o_ruta_valida(texto_item):
+                            cfg_t = _buscar_en_catalogo(texto_item)
+                            img_t = _resolver_ruta_imagen(cfg_t.get("imagen")) if cfg_t else None
+                            vid_t = cfg_t.get("video") if cfg_t else "https://www.youtube.com/watch?v=rT7DgCr-3pg"
+                            reps_t = cfg_t.get("reps_ref", "") if cfg_t else ""
+                            ext_t = [cfg_t["tecnica"]] if cfg_t and cfg_t.get("tecnica") else None
+                            _renderizar_ficha_ejercicio(
+                                texto_item,
+                                img_t,
+                                vid_t,
+                                reps_badge=reps_t,
+                                extras=ext_t,
+                                clave_unica=f"rut_txt_{grupo}_{idx_ej}",
                             )
-                            if detalle:
-                                st.caption(detalle)
-                        else:
-                            st.write(f"• {ej}")
             else:
-                with st.container(border=True):
-                    st.write(ejercicios)
+                val_str = str(items)
+                if not _es_url_o_ruta_valida(val_str):
+                    with st.container(border=True):
+                        st.write(items)
     else:
-        with st.container(border=True):
-            st.write("Selecciona o revisa tu rutina en `motor_entrenamiento.py`.")
+        st.info("No hay ejercicios configurados para esta selección.")
+
+    with st.expander("📋 Fichas separadas de los 22 ejercicios"):
+        for idx_cat, (_, cfg_ej) in enumerate(CATALOGO_EJERCICIOS.items()):
+            nom_cat = cfg_ej.get("titulo", "Ejercicio")
+            grp_cat = cfg_ej.get("grupo", "")
+            reps_cat = cfg_ej.get("reps_ref", "")
+            img_cat = _resolver_ruta_imagen(cfg_ej.get("imagen"))
+            vid_cat = cfg_ej.get("video")
+            det_cat = [cfg_ej["tecnica"]] if cfg_ej.get("tecnica") else None
+            _renderizar_ficha_ejercicio(
+                nom_cat,
+                img_cat,
+                vid_cat,
+                reps_badge=reps_cat,
+                extras=det_cat,
+                grupo_txt=grp_cat,
+                clave_unica=f"cat_{idx_cat}_{nom_cat}",
+            )
 
     if ALTERNATIVAS_EJERCICIO:
-        with st.expander("🔄 Ver ejercicios alternativos"):
-            for grupo, alts in ALTERNATIVAS_EJERCICIO.items():
-                st.write(f"**{grupo}:** {', '.join(alts) if isinstance(alts, (list, tuple)) else alts}")
+        with st.expander("🔄 Alternativas de ejercicios"):
+            for k_alt, v_alt in ALTERNATIVAS_EJERCICIO.items():
+                st.write(f"**{k_alt}:** {', '.join(v_alt) if isinstance(v_alt, (list, tuple)) else v_alt}")
 
+# --- LISTA DE LA COMPRA ---
 elif seccion == "Lista de la compra":
     st.markdown("<div class='titulo-hoy'>Lista de la compra</div>", unsafe_allow_html=True)
-
-    nuevo_item = st.text_input("Agregar producto o ingrediente", placeholder="Ej. Pechuga de pollo 1 kg, avena, plátano...")
-    if st.button("➕ Agregar a la lista", type="primary"):
-        if nuevo_item.strip():
-            st.session_state.lista_compra.append(nuevo_item.strip())
+    item_nuevo = st.text_input("Nuevo producto", placeholder="Ej. Avena, huevos, pollo...", key="compra_nuevo_txt")
+    if st.button("➕ Agregar", type="primary", key="compra_btn_add"):
+        if item_nuevo.strip():
+            st.session_state.lista_compra.append(item_nuevo.strip())
             if st.session_state.gmail_activo:
                 guardar_lista_gmail(st.session_state.gmail_activo, st.session_state.lista_compra)
             st.rerun()
 
     if not st.session_state.lista_compra:
-        st.info("Tu lista de la compra está vacía. Agrega productos arriba o envíalos desde Menú semanal.")
+        st.info("Lista vacía.")
     else:
-        restantes = []
-        for idx_item, item_txt in enumerate(st.session_state.lista_compra):
+        quedan = []
+        borrado = False
+        for i_item, prod in enumerate(st.session_state.lista_compra):
             with st.container(border=True):
-                ic1, ic2 = st.columns([0.82, 0.18])
-                with ic1:
-                    marcado = st.checkbox(str(item_txt), value=False, key=f"compra_chk_{idx_item}")
-                with ic2:
-                    if st.button("🗑️", key=f"compra_del_{idx_item}", use_container_width=True):
+                p1, p2 = st.columns([0.84, 0.16])
+                with p1:
+                    chk_p = st.checkbox(str(prod), value=False, key=f"chk_prod_{i_item}")
+                with p2:
+                    if st.button("🗑️", key=f"del_prod_{i_item}", use_container_width=True):
+                        borrado = True
                         continue
-                if not marcado:
-                    restantes.append(item_txt)
-
-        if len(restantes) != len(st.session_state.lista_compra):
-            st.session_state.lista_compra = restantes
+                if not chk_p:
+                    quedan.append(prod)
+        if borrado or len(quedan) != len(st.session_state.lista_compra):
+            st.session_state.lista_compra = quedan
             if st.session_state.gmail_activo:
                 guardar_lista_gmail(st.session_state.gmail_activo, st.session_state.lista_compra)
             st.rerun()
 
-        st.write("")
-        resumen_txt = lista_a_texto_resumen(st.session_state.lista_compra) if callable(lista_a_texto_resumen) else "\n".join(st.session_state.lista_compra)
-        st.text_area("Resumen listo para copiar", value=resumen_txt, height=130)
+        try:
+            texto_res = lista_a_texto_resumen(st.session_state.lista_compra)
+        except Exception:
+            texto_res = "\n".join([str(x) for x in st.session_state.lista_compra])
+        st.text_area("Resumen", value=texto_res, height=120, key="compra_resumen_area")
 
+# --- PROGRESO ---
 elif seccion == "Progreso":
     st.markdown("<div class='titulo-hoy'>Progreso</div>", unsafe_allow_html=True)
-
     with st.container(border=True):
-        st.markdown("### ⚖️ Registrar peso de hoy")
-        p_col1, p_col2, p_col3 = st.columns([0.35, 0.4, 0.25])
-        with p_col1:
-            peso_reg = st.number_input("Peso actual (kg)", min_value=30.0, max_value=250.0, value=float(peso_u), step=0.1)
-        with p_col2:
-            nota_reg = st.text_input("Nota (opcional)", placeholder="Ej. Post-entreno, semana 2...")
-        with p_col3:
+        pr1, pr2, pr3 = st.columns([0.35, 0.4, 0.25])
+        with pr1:
+            peso_nuevo = st.number_input("Peso (kg)", min_value=30.0, max_value=250.0, value=float(peso_u), step=0.1, key="prog_peso")
+        with pr2:
+            nota_nueva = st.text_input("Nota", placeholder="Opcional", key="prog_nota")
+        with pr3:
             st.write("")
             st.write("")
-            if st.button("Guardar peso", type="primary", use_container_width=True):
+            if st.button("Guardar", type="primary", use_container_width=True, key="prog_btn_save"):
                 if st.session_state.gmail_activo:
                     guardar_registro_seguimiento(
                         {
                             "Gmail": st.session_state.gmail_activo,
                             "Fecha": st.session_state.fecha_sel.isoformat(),
-                            "Peso_kg": float(peso_reg),
-                            "Nota": nota_reg.strip(),
+                            "Peso_kg": float(peso_nuevo),
+                            "Nota": nota_nueva.strip(),
                         }
                     )
-                    st.success("Peso guardado en tu seguimiento.")
+                    st.success("Guardado.")
                     st.rerun()
                 else:
-                    st.warning("Inicia sesión con tu cuenta @gmail.com para guardar tu historial de peso.")
+                    st.warning("Inicia sesión con Gmail para guardar el seguimiento.")
 
-    df_s_actual = cargar_seguimiento()
-    if st.session_state.gmail_activo and not df_s_actual.empty:
-        sub_hist = df_s_actual[
-            df_s_actual["Gmail"].astype(str).str.strip().str.lower() == st.session_state.gmail_activo
-        ].copy()
-        if not sub_hist.empty:
-            sub_hist["Peso_kg"] = pd.to_numeric(sub_hist["Peso_kg"], errors="coerce")
-            sub_hist = sub_hist.dropna(subset=["Peso_kg"])
-            fig = go.Figure()
-            fig.add_trace(
-                go.Scatter(
-                    x=sub_hist["Fecha"] if "Fecha" in sub_hist.columns else list(range(len(sub_hist))),
-                    y=sub_hist["Peso_kg"],
-                    mode="lines+markers",
-                    name="Peso (kg)",
-                    line=dict(color="#e6c478", width=3),
-                    marker=dict(size=8, color="#3d9861"),
+    df_hist = cargar_seguimiento()
+    if st.session_state.gmail_activo and not df_hist.empty:
+        datos_u = df_hist[df_hist["Gmail"].astype(str).str.strip().str.lower() == st.session_state.gmail_activo].copy()
+        if not datos_u.empty and "Peso_kg" in datos_u.columns:
+            datos_u["Peso_kg"] = pd.to_numeric(datos_u["Peso_kg"], errors="coerce")
+            datos_u = datos_u.dropna(subset=["Peso_kg"])
+            if not datos_u.empty:
+                fig = go.Figure()
+                fig.add_trace(
+                    go.Scatter(
+                        x=datos_u["Fecha"] if "Fecha" in datos_u.columns else list(range(len(datos_u))),
+                        y=datos_u["Peso_kg"],
+                        mode="lines+markers",
+                        line=dict(color="#e6c478", width=3),
+                        marker=dict(size=8, color="#3d9861"),
+                    )
                 )
-            )
-            fig.update_layout(
-                paper_bgcolor="rgba(0,0,0,0)",
-                plot_bgcolor="rgba(22,43,31,0.65)",
-                font=dict(color="#f8faf8"),
-                xaxis=dict(title="Fecha", gridcolor="rgba(230,196,120,0.12)"),
-                yaxis=dict(title="Peso (kg)", gridcolor="rgba(230,196,120,0.12)"),
-                margin=dict(l=20, r=20, t=30, b=20),
-            )
-            st.plotly_chart(fig, use_container_width=True)
-        else:
-            st.info("Aún no tienes registros numéricos de peso.")
-    else:
-        st.info("Registra tu peso o inicia sesión con Gmail para ver tu evolución gráfica.")
+                fig.update_layout(
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="rgba(22,43,31,0.65)",
+                    font=dict(color="#f8faf8"),
+                    margin=dict(l=20, r=20, t=25, b=20),
+                )
+                st.plotly_chart(fig, use_container_width=True)
