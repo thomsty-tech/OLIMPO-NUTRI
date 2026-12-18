@@ -1,0 +1,34 @@
+{
+  "tommycampos675@gmail.com": {
+    "password_hash": "c91ee6edf82e589320341d562ba1b5e243717ccb1f3858a4a93f489ca39c46e7",
+    "perfil": {
+      "Nombre": "dad",
+      "Edad": 21,
+      "Peso (kg)": 70.0,
+      "Estatura (cm)": 172.0,
+      "Sexo": "Hombre",
+      "Estructura": "Mesomorfo",
+      "Actividad": "Moderado",
+      "Objetivo": "Ponerse en forma",
+      "Proposito": "adwadawdwad"
+    },
+    "comidas_registradas": {},
+    "comidas_kcal_registradas": {}
+  },
+  "josecampos@gmail.com": {
+    "password_hash": "c91ee6edf82e589320341d562ba1b5e243717ccb1f3858a4a93f489ca39c46e7",
+    "perfil": {
+      "Nombre": "josue campos",
+      "Edad": 22,
+      "Peso (kg)": 68.0,
+      "Estatura (cm)": 163.0,
+      "Sexo": "Hombre",
+      "Estructura": "Mesomorfo",
+      "Actividad": "Moderado",
+      "Objetivo": "Ponerse en forma",
+      "Proposito": "ganar masa moscular"
+    },
+    "comidas_registradas": {},
+    "comidas_kcal_registradas": {}
+  }
+}
