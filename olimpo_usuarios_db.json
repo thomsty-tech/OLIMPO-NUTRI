@@ -13,7 +13,9 @@
       "Proposito": "adwadawdwad"
     },
     "comidas_registradas": {},
-    "comidas_kcal_registradas": {}
+    "comidas_kcal_registradas": {},
+    "alimentos_extra": {},
+    "lista_compra": []
   },
   "josecampos@gmail.com": {
     "password_hash": "c91ee6edf82e589320341d562ba1b5e243717ccb1f3858a4a93f489ca39c46e7",

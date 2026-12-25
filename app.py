@@ -1,6 +1,11 @@
 from base64 import b64encode
 from datetime import date, timedelta
+import hashlib
+import hmac
+import json
+from pathlib import Path
 import re
+import time
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -12,7 +17,6 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="collapsed",
 )
-
 from motor_entrenamiento import RUTINAS_DB
 from motor_nutricion import calcular_macros_adaptativos
 from persistencia_csv import (
@@ -30,20 +34,52 @@ from persistencia_csv import (
 
 CLAVE_CREADOR = "nutri2026"
 SECCIONES_VALIDAS = {"Inicio", "Menú semanal", "Entrenamientos", "Lista de la compra", "Progreso"}
+USUARIOS_DB_PATH = Path("olimpo_usuarios_db.json")
+_SESION_SECRET = "olimpo_persist_key_v1"
 
-# ==========================================
-# PERSISTENCIA AL RECARGAR / ENTRAR A LA PÁGINA
-# ==========================================
+
+def _hash_password(password: str, salt: str = "olimpo_nutri_2026") -> str:
+    return hashlib.sha256(f"{salt}:{password}".encode("utf-8")).hexdigest()
+
+
+def _cargar_usuarios_db() -> dict:
+    if USUARIOS_DB_PATH.exists():
+        try:
+            return json.loads(USUARIOS_DB_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def _guardar_usuarios_db(db: dict) -> None:
+    USUARIOS_DB_PATH.write_text(json.dumps(db, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _firmar_sesion(correo: str) -> str:
+    return hmac.new(_SESION_SECRET.encode("utf-8"), correo.strip().lower().encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+
+
+def _verificar_firma_sesion(correo: str, firma: str) -> bool:
+    if not correo or not firma:
+        return False
+    return hmac.compare_digest(_firmar_sesion(correo), firma.strip())
+
+
+_db_init = _cargar_usuarios_db()
 _sesion_url = str(st.query_params.get("sesion", "") or "").strip().lower()
-_sesion_valida_url = _sesion_url if (es_gmail_valido(_sesion_url) and existe_cuenta_gmail(_sesion_url)) else ""
-
+_firma_url = str(st.query_params.get("firma", "") or "").strip()
+_sesion_valida_url = ""
+if _sesion_url and _verificar_firma_sesion(_sesion_url, _firma_url) and _sesion_url in _db_init:
+    _sesion_valida_url = _sesion_url
+elif _sesion_url and es_gmail_valido(_sesion_url) and existe_cuenta_gmail(_sesion_url):
+    _sesion_valida_url = _sesion_url
 _sec_url = str(st.query_params.get("seccion", "") or "").strip()
 if _sec_url not in SECCIONES_VALIDAS:
     _sec_url = "Inicio"
-
 _cajon_url = str(st.query_params.get("cajon", "") or "").strip().lower() in ("1", "true", "si", "yes")
-
 defaults = {
+    "autenticado": bool(_sesion_valida_url),
+    "auth_vista": "login",
     "en_planificador_entrada": not bool(_sesion_valida_url),
     "modo_form_entrada": "Básico",
     "gmail_activo": _sesion_valida_url,
@@ -56,7 +92,7 @@ defaults = {
     "seccion_antes_menu": _sec_url,
     "cajon_menu_abierto": _cajon_url,
     "vista_cajon": "principal",
-    "fecha_sel": date(2026, 12, 17),
+    "fecha_sel": date.today(),
     "comidas_registradas": {},
     "comidas_kcal_registradas": {},
     "ejercicios_registrados": {},
@@ -72,6 +108,7 @@ defaults = {
     "presupuesto_num": 15.0,
     "comidas_dia_num": 4,
     "factor_porcion_menu": 1.00,
+    "_forzar_logout": False,
 }
 for k, v in defaults.items():
     if k not in st.session_state:
@@ -79,115 +116,110 @@ for k, v in defaults.items():
 
 
 def _sincronizar_url_sesion():
-    if st.session_state.get("_forzar_logout"):
-        for clave_q in ("sesion", "seccion", "cajon"):
+    if st.session_state.get("_forzar_logout") or not st.session_state.get("autenticado"):
+        for clave_q in ("sesion", "firma", "seccion", "cajon"):
             if clave_q in st.query_params:
                 del st.query_params[clave_q]
         return
-
-    if st.session_state.gmail_activo and not st.session_state.en_planificador_entrada:
-        st.query_params["sesion"] = st.session_state.gmail_activo
-        st.query_params["seccion"] = st.session_state.seccion_activa
-        if st.session_state.cajon_menu_abierto:
+    correo = str(st.session_state.get("gmail_activo") or "").strip().lower()
+    if correo and not st.session_state.get("en_planificador_entrada"):
+        st.query_params["sesion"] = correo
+        st.query_params["firma"] = _firmar_sesion(correo)
+        st.query_params["seccion"] = st.session_state.get("seccion_activa", "Inicio")
+        if st.session_state.get("cajon_menu_abierto"):
             st.query_params["cajon"] = "1"
         elif "cajon" in st.query_params:
             del st.query_params["cajon"]
-    elif not st.session_state.gmail_activo:
-        for clave_q in ("sesion", "seccion", "cajon"):
-            if clave_q in st.query_params:
-                del st.query_params[clave_q]
 
 
-def _cerrar_sesion_olimpo():
-    correo_act = str(st.session_state.get("gmail_activo") or "").strip().lower()
-    if correo_act:
-        try:
-            guardar_perfil_gmail(correo_act, st.session_state.get("temp_perfil", {}))
-        except Exception:
-            pass
-        try:
-            guardar_lista_gmail(correo_act, st.session_state.get("lista_compra", []))
-        except Exception:
-            pass
-    # ... resto del borrado, _forzar_logout = True, query_params.clear() y st.rerun()
-
-
-if _sesion_valida_url and not st.session_state.get("_sesion_hidratada"):
-    _df_p_init = cargar_perfiles()
-    _m_init = _df_p_init[_df_p_init["Gmail"].astype(str).str.strip().str.lower() == _sesion_valida_url]
-    if not _m_init.empty:
-        _row_i = _m_init.iloc[-1].to_dict()
-        st.session_state.gmail_activo = _sesion_valida_url
+def _hidratar_desde_db_si_hace_falta():
+    correo = str(st.session_state.get("gmail_activo") or "").strip().lower()
+    if not correo or st.session_state.get("_sesion_hidratada"):
+        return
+    db = _cargar_usuarios_db()
+    reg = db.get(correo)
+    if reg:
+        perfil = dict(reg.get("perfil", {}))
+        if "Peso (kg)" not in perfil and "Peso" in perfil:
+            perfil["Peso (kg)"] = perfil["Peso"]
+        if "Estatura (cm)" not in perfil and "Altura" in perfil:
+            perfil["Estatura (cm)"] = perfil["Altura"]
+        st.session_state.temp_perfil = perfil
+        st.session_state.comidas_registradas = dict(reg.get("comidas_registradas", {}))
+        st.session_state.comidas_kcal_registradas = dict(reg.get("comidas_kcal_registradas", {}))
+        if isinstance(reg.get("lista_compra"), list):
+            st.session_state.lista_compra = reg["lista_compra"]
+        st.session_state.autenticado = True
         st.session_state.en_planificador_entrada = False
-        st.session_state.seccion_activa = _sec_url
-        st.session_state.seccion_antes_menu = _sec_url
-        st.session_state.cajon_menu_abierto = _cajon_url
-        st.session_state.estrategia_macros = _row_i.get("Estrategia macros", "Equilibrado")
-        st.session_state.comidas_dia_num = int(float(_row_i.get("Comidas/día", 4)))
-        st.session_state.temp_perfil = {
-            "Nombre": _row_i.get("Nombre", "Usuario"),
-            "Edad": int(float(_row_i.get("Edad", 30))),
-            "Estatura (cm)": float(_row_i.get("Estatura (cm)", 173)),
-            "Sexo": _row_i.get("Sexo", "Hombre"),
-            "Peso (kg)": float(_row_i.get("Peso (kg)", 83.9)),
-            "Actividad": _row_i.get("Actividad", "Sedentario"),
-            "Objetivo": _row_i.get("Objetivo", "Reducir grasa"),
-            "Dieta": _row_i.get("Dieta", "Omnívora"),
-            "Comidas/día": int(float(_row_i.get("Comidas/día", 4))),
-            "Restricciones": _row_i.get("Restricciones", "Ninguna"),
-            "Presupuesto": float(st.session_state.presupuesto_num),
-        }
-        try:
-            _raw_l = cargar_lista_gmail(_sesion_valida_url)
-            if isinstance(_raw_l, list):
-                st.session_state.lista_compra = [
-                    x
-                    if isinstance(x, dict)
-                    else {"id": f"url_{idx}", "nombre": str(x), "cantidad": "", "kcal": None, "precio": None}
-                    for idx, x in enumerate(_raw_l)
-                ]
-        except Exception:
-            pass
+    else:
+        df_p_init = cargar_perfiles()
+        m_init = df_p_init[df_p_init["Gmail"].astype(str).str.strip().str.lower() == correo]
+        if not m_init.empty:
+            row_i = m_init.iloc[-1].to_dict()
+            st.session_state.estrategia_macros = row_i.get("Estrategia macros", "Equilibrado")
+            st.session_state.comidas_dia_num = int(float(row_i.get("Comidas/día", 4)))
+            st.session_state.temp_perfil = {
+                "Nombre": row_i.get("Nombre", "Usuario"),
+                "Edad": int(float(row_i.get("Edad", 30))),
+                "Estatura (cm)": float(row_i.get("Estatura (cm)", 173)),
+                "Sexo": row_i.get("Sexo", "Hombre"),
+                "Peso (kg)": float(row_i.get("Peso (kg)", 83.9)),
+                "Actividad": row_i.get("Actividad", "Sedentario"),
+                "Objetivo": row_i.get("Objetivo", "Reducir grasa"),
+                "Dieta": row_i.get("Dieta", "Omnívora"),
+                "Comidas/día": int(float(row_i.get("Comidas/día", 4))),
+                "Restricciones": row_i.get("Restricciones", "Ninguna"),
+                "Presupuesto": float(st.session_state.presupuesto_num),
+            }
+            try:
+                raw_l = cargar_lista_gmail(correo)
+                if isinstance(raw_l, list):
+                    st.session_state.lista_compra = [
+                        x if isinstance(x, dict) else {"id": f"url_{idx}", "nombre": str(x), "cantidad": "", "kcal": None}
+                        for idx, x in enumerate(raw_l)
+                    ]
+            except Exception:
+                pass
+            st.session_state.autenticado = True
+            st.session_state.en_planificador_entrada = False
     st.session_state["_sesion_hidratada"] = True
 
+
+if _sesion_valida_url and not st.session_state.get("_forzar_logout"):
+    st.session_state.gmail_activo = _sesion_valida_url
+    _hidratar_desde_db_si_hace_falta()
 _sincronizar_url_sesion()
 
 st.markdown(
     """
     <style>
     @import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
-
     [data-testid="stSidebar"], [data-testid="collapsedControl"], #MainMenu, footer,
     [data-testid="stToolbar"], [data-testid="stDecoration"], [data-testid="stStatusWidget"] {
         display: none !important;
     }
-
     header[data-testid="stHeader"] {
         background: #0d2416 !important;
         background-color: #0d2416 !important;
         color: #0d2416 !important;
     }
-
     html, body, .stApp, [data-testid="stAppViewContainer"] {
         font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
         background: radial-gradient(circle at top, #1b3627 0%, #112218 65%, #0c1811 100%) !important;
         background-color: #0d2416 !important;
         color: #ffffff;
     }
-
     .block-container {
         max-width: 1120px !important;
         padding-top: 3.5rem !important;
         padding-bottom: 3.5rem !important;
     }
-
     hr, [data-testid="stDivider"] hr {
         border: none !important;
         border-top: 1px solid rgba(230, 196, 120, 0.35) !important;
         background-color: transparent !important;
         opacity: 1 !important;
     }
-
     div[data-testid="stVerticalBlockBorderWrapper"],
     div[data-testid="stVerticalBlockBorderWrapper"] > div {
         background-color: #162b1f !important;
@@ -200,7 +232,6 @@ st.markdown(
         box-shadow: 0 10px 26px rgba(0, 0, 0, 0.28);
         margin-bottom: 16px;
     }
-
     div[data-testid="stVerticalBlockBorderWrapper"] p,
     div[data-testid="stVerticalBlockBorderWrapper"] span,
     div[data-testid="stVerticalBlockBorderWrapper"] label,
@@ -209,8 +240,8 @@ st.markdown(
     div[data-testid="stVerticalBlockBorderWrapper"] h3,
     div[data-testid="stVerticalBlockBorderWrapper"] h4 {
         color: #ffffff !important;
+        -webkit-text-fill-color: #ffffff !important;
     }
-
     div[data-baseweb="input"],
     div[data-baseweb="input"] > div,
     div[data-baseweb="select"] > div,
@@ -230,7 +261,19 @@ st.markdown(
         color: #ffffff !important;
         -webkit-text-fill-color: #ffffff !important;
     }
-
+    [data-testid="stWidgetLabel"],
+    [data-testid="stWidgetLabel"] p,
+    [data-testid="stWidgetLabel"] span,
+    label[data-testid="stWidgetLabel"] {
+        color: #ffffff !important;
+        -webkit-text-fill-color: #ffffff !important;
+        opacity: 1 !important;
+    }
+    [data-testid="stCheckbox"] label,
+    [data-testid="stCheckbox"] span {
+        color: #ffffff !important;
+        -webkit-text-fill-color: #ffffff !important;
+    }
     div[data-testid="stSlider"] [data-baseweb="slider"] > div > div {
         background: rgba(230, 196, 120, 0.25) !important;
     }
@@ -241,40 +284,11 @@ st.markdown(
     div[data-testid="stSlider"] [data-testid="stThumbValue"] {
         color: #e6c478 !important;
     }
-
-    .olimpo-brand-kicker {
-        font-family: 'Cinzel', Georgia, serif;
-        color: #e6c478;
-        font-size: 0.85rem;
-        font-weight: 700;
-        letter-spacing: 0.22em;
-        text-align: center;
-        text-transform: uppercase;
-        margin-bottom: 4px;
-    }
-    .hero-gen-title {
-        font-family: 'Cinzel', Georgia, serif;
-        font-size: 2.3rem;
-        font-weight: 800;
-        color: #e6c478;
-        text-align: center;
-        letter-spacing: 0.04em;
-        margin: 0.15rem 0 0.5rem 0;
-        line-height: 1.15;
-    }
-    .hero-gen-sub {
-        text-align: center;
-        color: #e6c478;
-        font-size: 0.82rem;
-        font-weight: 700;
-        letter-spacing: 0.16em;
-        margin-bottom: 0.65rem;
-    }
     .titulo-hoy {
         font-family: 'Cinzel', Georgia, serif;
         font-size: 2rem;
         font-weight: 800;
-        color: #e6c478;
+        color: #f2d58b;
         letter-spacing: 0.03em;
         margin: 0 0 4px 0;
         line-height: 1.15;
@@ -283,7 +297,7 @@ st.markdown(
         display: inline-flex;
         align-items: center;
         gap: 6px;
-        background-color: rgba(230, 196, 120, 0.14);
+        background-color: rgba(230, 196, 120, 0.16);
         color: #ffffff;
         border: 1.5px solid rgba(230, 196, 120, 0.65);
         border-radius: 999px;
@@ -328,17 +342,10 @@ st.markdown(
         margin-bottom: 10px;
         margin-right: 8px;
     }
-    .pildora-meta b { color: #e6c478; }
-    .macro-mini-card {
-        background-color: #13251b;
-        color: #ffffff;
-        border: 1.5px solid rgba(230, 196, 120, 0.52);
-        border-radius: 16px;
-        padding: 13px 15px;
-    }
+    .pildora-meta b { color: #f2d58b; }
     .cat-header-verde {
-        background-color: rgba(230, 196, 120, 0.14);
-        color: #e6c478;
+        background-color: rgba(230, 196, 120, 0.16);
+        color: #f2d58b;
         border: 1.5px solid rgba(230, 196, 120, 0.55);
         font-weight: 700;
         padding: 10px 16px;
@@ -350,12 +357,12 @@ st.markdown(
         font-family: 'Cinzel', Georgia, serif;
         font-size: 1.25rem;
         font-weight: 800;
-        color: #e6c478 !important;
+        color: #f2d58b !important;
         margin-bottom: 6px;
     }
     .ficha-ej-reps {
         display: inline-block;
-        background-color: rgba(230, 196, 120, 0.14);
+        background-color: rgba(230, 196, 120, 0.16);
         color: #ffffff !important;
         border: 1.5px solid rgba(230, 196, 120, 0.58);
         border-radius: 999px;
@@ -374,21 +381,6 @@ st.markdown(
         margin-top: 10px;
         margin-bottom: 14px;
     }
-    .banner-creador-ok {
-        background: linear-gradient(135deg, #163323 0%, #1d4630 100%);
-        color: #ffffff !important;
-        border: 1.5px solid rgba(230, 196, 120, 0.85);
-        border-radius: 14px;
-        padding: 12px 16px;
-        font-weight: 700;
-        margin-bottom: 12px;
-    }
-    .ing-card-row {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        padding: 4px 0;
-    }
     .ing-thumb {
         width: 48px;
         height: 48px;
@@ -403,12 +395,11 @@ st.markdown(
         border: 1.5px solid rgba(230, 196, 120, 0.72) !important;
         border-radius: 16px !important;
     }
-    [data-testid="stMetricValue"], [data-testid="stMetricValue"] div { color: #e6c478 !important; }
+    [data-testid="stMetricValue"], [data-testid="stMetricValue"] div { color: #f2d58b !important; }
     </style>
     """,
     unsafe_allow_html=True,
 )
-
 components.html(
     """
     <script>
@@ -422,10 +413,6 @@ components.html(
     """,
     height=0,
 )
-
-# ==========================================
-# VIDEOS ÚNICOS POR EJERCICIO + MINIATURAS SVG DE INGREDIENTES
-# ==========================================
 VIDEOS_POR_EJERCICIO = {
     "press banca": "https://www.youtube.com/watch?v=xRDeg9X1_28",
     "press en máquina": "https://www.youtube.com/watch?v=N7DjfGB8-xY",
@@ -446,7 +433,6 @@ VIDEOS_POR_EJERCICIO = {
     "cardio 30 minutos": "https://www.youtube.com/watch?v=QhuMeVnn_qU",
     "calistenia": "https://www.youtube.com/watch?v=91axiqF5Tco",
 }
-
 VIDEOS_RESPALDO_UNICOS = [
     "https://www.youtube.com/watch?v=Om8a7d8ryzk",
     "https://www.youtube.com/watch?v=OgPucD5PCoY",
@@ -492,6 +478,7 @@ IMAGENES_INGREDIENTES = {
     "morocho": _svg_data_uri("🌽", "#473f1e", "#222114"),
     "pollo": _svg_data_uri("🍗", "#473524", "#221b15"),
     "pechuga de pollo": _svg_data_uri("🍗", "#453625", "#211b15"),
+    "pavo": _svg_data_uri("🦃", "#473524", "#221b15"),
     "carne": _svg_data_uri("🥩", "#4d2727", "#231416"),
     "pescado": _svg_data_uri("🐟", "#1f414d", "#12262e"),
     "atún": _svg_data_uri("🥫", "#1f414d", "#12262e"),
@@ -541,7 +528,6 @@ def _youtube_embed_url(url: str) -> str:
 
 def _resolver_video_ejercicio(nombre_ej: str, item_dict: dict, videos_usados: set) -> str:
     nom_l = str(nombre_ej or "").strip().lower()
-
     for clave, url in VIDEOS_POR_EJERCICIO.items():
         if clave in nom_l:
             embed = _youtube_embed_url(url)
@@ -549,20 +535,17 @@ def _resolver_video_ejercicio(nombre_ej: str, item_dict: dict, videos_usados: se
                 videos_usados.add(embed)
                 return url
             return url
-
     for campo in ("video", "url_video", "youtube", "url"):
         url = str(item_dict.get(campo) or "").strip()
         embed = _youtube_embed_url(url)
         if embed and embed not in videos_usados:
             videos_usados.add(embed)
             return url
-
     for url in VIDEOS_RESPALDO_UNICOS:
         embed = _youtube_embed_url(url)
         if embed and embed not in videos_usados:
             videos_usados.add(embed)
             return url
-
     return VIDEOS_RESPALDO_UNICOS[0]
 
 
@@ -579,50 +562,120 @@ def _estimar_kcal_ejercicio(nombre_ej: str, series_val, peso_kg: float) -> int:
     return int(round(base_kcal * factor_peso))
 
 
-# ==========================================
-# CATÁLOGO DE INGREDIENTES Y RECETAS SEMANALES
-# ==========================================
 CATALOGO_INGREDIENTES = {
-    "huevo": {"unidad": "ud", "base": 2, "kcal_ud": 72, "precio_ud": 0.22},
-    "huevos": {"unidad": "ud", "base": 2, "kcal_ud": 72, "precio_ud": 0.22},
-    "claras de huevo": {"unidad": "ml", "base": 120, "kcal_100ml": 52, "precio_100ml": 0.35},
-    "avena": {"unidad": "g", "base": 80, "kcal_100g": 389, "precio_100g": 0.35},
-    "arroz": {"unidad": "g", "base": 90, "kcal_100g": 130, "precio_100g": 0.22},
-    "arroz integral": {"unidad": "g", "base": 90, "kcal_100g": 112, "precio_100g": 0.26},
-    "pasta": {"unidad": "g", "base": 90, "kcal_100g": 131, "precio_100g": 0.25},
-    "quinoa": {"unidad": "g", "base": 85, "kcal_100g": 120, "precio_100g": 0.55},
-    "pan": {"unidad": "ud", "base": 2, "kcal_ud": 80, "precio_ud": 0.20},
-    "pan integral": {"unidad": "ud", "base": 2, "kcal_ud": 82, "precio_ud": 0.24},
-    "morocho": {"unidad": "g", "base": 80, "kcal_100g": 140, "precio_100g": 0.28},
-    "pollo": {"unidad": "g", "base": 150, "kcal_100g": 165, "precio_100g": 0.72},
-    "pechuga de pollo": {"unidad": "g", "base": 160, "kcal_100g": 165, "precio_100g": 0.78},
-    "carne": {"unidad": "g", "base": 140, "kcal_100g": 220, "precio_100g": 0.95},
-    "pescado": {"unidad": "g", "base": 150, "kcal_100g": 140, "precio_100g": 0.90},
-    "atún": {"unidad": "g", "base": 120, "kcal_100g": 130, "precio_100g": 0.85},
-    "salmón": {"unidad": "g", "base": 150, "kcal_100g": 208, "precio_100g": 1.60},
-    "tofu": {"unidad": "g", "base": 160, "kcal_100g": 76, "precio_100g": 0.65},
-    "tempeh": {"unidad": "g", "base": 140, "kcal_100g": 192, "precio_100g": 0.75},
-    "lentejas": {"unidad": "g", "base": 120, "kcal_100g": 116, "precio_100g": 0.30},
-    "frijoles": {"unidad": "g", "base": 120, "kcal_100g": 127, "precio_100g": 0.32},
-    "garbanzos": {"unidad": "g", "base": 120, "kcal_100g": 164, "precio_100g": 0.34},
-    "leche": {"unidad": "ml", "base": 240, "kcal_100ml": 62, "precio_100ml": 0.14},
-    "bebida de almendra": {"unidad": "ml", "base": 240, "kcal_100ml": 24, "precio_100ml": 0.25},
-    "bebida de soya": {"unidad": "ml", "base": 240, "kcal_100ml": 45, "precio_100ml": 0.22},
-    "yogur griego": {"unidad": "g", "base": 180, "kcal_100g": 73, "precio_100g": 0.48},
-    "queso": {"unidad": "g", "base": 45, "kcal_100g": 350, "precio_100g": 0.85},
-    "café": {"unidad": "ml", "base": 200, "kcal_100ml": 5, "precio_100ml": 0.20},
-    "banano": {"unidad": "ud", "base": 1, "kcal_ud": 105, "precio_ud": 0.18},
-    "manzana": {"unidad": "ud", "base": 1, "kcal_ud": 95, "precio_ud": 0.35},
-    "frutos rojos": {"unidad": "g", "base": 100, "kcal_100g": 50, "precio_100g": 0.65},
-    "palta": {"unidad": "g", "base": 70, "kcal_100g": 160, "precio_100g": 0.55},
-    "brócoli": {"unidad": "g", "base": 120, "kcal_100g": 34, "precio_100g": 0.35},
-    "espinaca": {"unidad": "g", "base": 80, "kcal_100g": 23, "precio_100g": 0.30},
-    "ensalada": {"unidad": "g", "base": 130, "kcal_100g": 35, "precio_100g": 0.45},
-    "verdura": {"unidad": "g", "base": 120, "kcal_100g": 38, "precio_100g": 0.35},
-    "aceite de oliva": {"unidad": "ml", "base": 12, "kcal_100ml": 884, "precio_100ml": 1.20},
-    "nueces": {"unidad": "g", "base": 30, "kcal_100g": 654, "precio_100g": 1.40},
-    "semillas de chía": {"unidad": "g", "base": 20, "kcal_100g": 486, "precio_100g": 0.70},
+    "huevo": {"unidad": "ud", "base": 2, "kcal_ud": 72},
+    "huevos": {"unidad": "ud", "base": 2, "kcal_ud": 72},
+    "claras de huevo": {"unidad": "ml", "base": 120, "kcal_100ml": 52},
+    "avena": {"unidad": "g", "base": 80, "kcal_100g": 389},
+    "arroz": {"unidad": "g", "base": 90, "kcal_100g": 130},
+    "arroz integral": {"unidad": "g", "base": 90, "kcal_100g": 112},
+    "pasta": {"unidad": "g", "base": 90, "kcal_100g": 131},
+    "quinoa": {"unidad": "g", "base": 85, "kcal_100g": 120},
+    "pan": {"unidad": "ud", "base": 2, "kcal_ud": 80},
+    "pan integral": {"unidad": "ud", "base": 2, "kcal_ud": 82},
+    "morocho": {"unidad": "g", "base": 80, "kcal_100g": 140},
+    "pollo": {"unidad": "g", "base": 150, "kcal_100g": 165},
+    "pechuga de pollo": {"unidad": "g", "base": 160, "kcal_100g": 165},
+    "pavo": {"unidad": "g", "base": 150, "kcal_100g": 135},
+    "pechuga de pavo": {"unidad": "g", "base": 150, "kcal_100g": 135},
+    "carne": {"unidad": "g", "base": 140, "kcal_100g": 220},
+    "pescado": {"unidad": "g", "base": 150, "kcal_100g": 140},
+    "atún": {"unidad": "g", "base": 120, "kcal_100g": 130},
+    "salmón": {"unidad": "g", "base": 150, "kcal_100g": 208},
+    "tofu": {"unidad": "g", "base": 160, "kcal_100g": 76},
+    "tempeh": {"unidad": "g", "base": 140, "kcal_100g": 192},
+    "lentejas": {"unidad": "g", "base": 120, "kcal_100g": 116},
+    "frijoles": {"unidad": "g", "base": 120, "kcal_100g": 127},
+    "garbanzos": {"unidad": "g", "base": 120, "kcal_100g": 164},
+    "leche": {"unidad": "ml", "base": 240, "kcal_100ml": 62},
+    "bebida de almendra": {"unidad": "ml", "base": 240, "kcal_100ml": 24},
+    "bebida de soya": {"unidad": "ml", "base": 240, "kcal_100ml": 45},
+    "yogur griego": {"unidad": "g", "base": 180, "kcal_100g": 73},
+    "queso": {"unidad": "g", "base": 45, "kcal_100g": 350},
+    "café": {"unidad": "ml", "base": 200, "kcal_100ml": 5},
+    "banano": {"unidad": "ud", "base": 1, "kcal_ud": 105},
+    "manzana": {"unidad": "ud", "base": 1, "kcal_ud": 95},
+    "frutos rojos": {"unidad": "g", "base": 100, "kcal_100g": 50},
+    "palta": {"unidad": "g", "base": 70, "kcal_100g": 160},
+    "brócoli": {"unidad": "g", "base": 120, "kcal_100g": 34},
+    "espinaca": {"unidad": "g", "base": 80, "kcal_100g": 23},
+    "ensalada": {"unidad": "g", "base": 130, "kcal_100g": 35},
+    "verdura": {"unidad": "g", "base": 120, "kcal_100g": 38},
+    "aceite de oliva": {"unidad": "ml", "base": 12, "kcal_100ml": 884},
+    "nueces": {"unidad": "g", "base": 30, "kcal_100g": 654},
+    "semillas de chía": {"unidad": "g", "base": 20, "kcal_100g": 486},
 }
+PERFILES_TIPO_COMIDA = {
+    "carnes_aves_pescado": {
+        "keywords": ("pollo", "pavo", "res", "cerdo", "ternera", "cordero", "churrasco", "lomo", "chuleta", "pescado", "atun", "atún", "salmon", "salmón", "camaron", "camarón", "merluza", "tilapia", "trucha", "jamon", "jamón", "chorizo", "salchicha"),
+        "unidad": "g", "base": 150, "kcal_100g": 175,
+    },
+    "huevos_lacteos": {
+        "keywords": ("huevo", "huevos", "yema", "clara", "queso", "requeson", "requesón", "yogur", "yogurt", "kefir", "cuajada", "ricota", "cottage"),
+        "unidad": "g", "base": 110, "kcal_100g": 145,
+    },
+    "cereales_tuberculos": {
+        "keywords": ("arroz", "avena", "quinoa", "quinua", "pasta", "fideo", "macarron", "pan", "tortilla", "arepa", "papa", "patata", "camote", "yuca", "platano", "plátano", "verde", "maiz", "maíz", "choclo", "morocho", "cereal", "granola", "cuscus", "centeno"),
+        "unidad": "g", "base": 95, "kcal_100g": 155,
+    },
+    "legumbres_soya": {
+        "keywords": ("lenteja", "frijol", "frejol", "fréjol", "poroto", "garbanzo", "arveja", "chicharo", "chícharo", "haba", "tofu", "tempeh", "soja", "soya", "edamame"),
+        "unidad": "g", "base": 120, "kcal_100g": 135,
+    },
+    "frutas": {
+        "keywords": ("manzana", "pera", "banano", "banana", "guineo", "naranja", "mandarina", "fresa", "frutilla", "mora", "arandano", "arándano", "uva", "sandia", "sandía", "melon", "melón", "pina", "piña", "mango", "papaya", "kiwi", "durazno", "ciruela", "fruto", "fruta"),
+        "unidad": "g", "base": 140, "kcal_100g": 62,
+    },
+    "verduras_hortalizas": {
+        "keywords": ("brocoli", "brócoli", "espinaca", "lechuga", "tomate", "pepino", "zanahoria", "cebolla", "ajo", "pimiento", "pimenton", "pimentón", "calabacin", "calabacín", "zapallo", "col", "repollo", "apio", "esparrago", "espárrago", "champinon", "champiñón", "seta", "verdura", "ensalada", "acelga"),
+        "unidad": "g", "base": 130, "kcal_100g": 36,
+    },
+    "grasas_frutos_secos": {
+        "keywords": ("palta", "aguacate", "nuez", "nueces", "almendra", "mani", "maní", "cacahuate", "pistacho", "anacardo", "chia", "chía", "linaza", "ajonjoli", "ajonjolí", "aceite", "mantequilla", "ghee", "coco"),
+        "unidad": "g", "base": 28, "kcal_100g": 520,
+    },
+    "bebidas": {
+        "keywords": ("leche", "bebida", "cafe", "café", "te", "té", "infusion", "infusión", "agua", "jugo", "zumo", "batido", "smoothie"),
+        "unidad": "ml", "base": 220, "kcal_100ml": 45,
+    },
+}
+NO_ALIMENTOS_EXACTOS = {
+    "jose", "luis", "jose luis", "juan", "carlos", "pedro", "maria", "maría", "ana", "sofia", "sofía",
+    "andres", "andrés", "diego", "mateo", "lucia", "lucía", "camila", "valeria", "fernando", "jorge",
+    "luisito", "pepe", "raul", "raúl", "santiago", "daniel", "alejandro", "miguel", "david", "pablo",
+    "carro", "auto", "moto", "casa", "silla", "mesa", "celular", "telefono", "teléfono", "computadora",
+    "laptop", "zapato", "zapatos", "camisa", "pantalon", "pantalón", "libro", "cuaderno", "perro", "gato",
+    "dinero", "billete", "moneda", "reloj", "llave", "llaves", "lapiz", "lápiz",
+}
+
+
+def _es_alimento_valido(nombre: str) -> tuple[bool, str]:
+    limpio = re.sub(r"\s+", " ", str(nombre or "").strip())
+    if len(limpio) < 2:
+        return False, "Escribe un alimento válido."
+    if re.fullmatch(r"[\d\s.,+-]+", limpio):
+        return False, "Ingresa el nombre de un alimento, no solo números."
+    low = limpio.lower()
+    if low in NO_ALIMENTOS_EXACTOS:
+        return False, f"'{limpio}' no es un alimento. Escribe solo comidas o ingredientes."
+    if _buscar_cfg_ingrediente(low) is not None:
+        return True, ""
+    for perfil_info in PERFILES_TIPO_COMIDA.values():
+        if any(kw in low for kw in perfil_info["keywords"]):
+            return True, ""
+    tokens = low.split()
+    if len(tokens) == 2 and all(t in NO_ALIMENTOS_EXACTOS for t in tokens):
+        return False, f"'{limpio}' no parece ser un alimento."
+    return False, f"'{limpio}' no está reconocido como alimento. Prueba con carnes, frutas, verduras, cereales, lácteos o legumbres."
+
+
+def _detectar_perfil_comida(nombre: str) -> dict | None:
+    low = str(nombre or "").strip().lower()
+    for _, info in PERFILES_TIPO_COMIDA.items():
+        if any(kw in low for kw in info["keywords"]):
+            return info
+    return None
+
 
 RECETAS_SEMANALES = {
     "Omnívora": {
@@ -921,7 +974,7 @@ RECETAS_SEMANALES = {
         ],
         "MERIENDAS": [
             ("Nueces y manzana", ["Nueces", "Manzana"], "Nueces con manzana."),
-            ("Banano y chía", ["Banano", "Semillas de chía"], "Banano con chía."),
+            ("Banano con chía", ["Banano", "Semillas de chía"], "Banano con chía."),
             ("Frutos rojos y nueces", ["Frutos rojos", "Nueces"], "Frutos rojos con nueces."),
             ("Palta y manzana", ["Palta", "Manzana"], "Palta y manzana."),
             ("Nueces y chía", ["Nueces", "Semillas de chía"], "Nueces con chía."),
@@ -930,19 +983,11 @@ RECETAS_SEMANALES = {
         ],
     },
 }
-
 DIETAS_INGREDIENTES_BASE = {
     dieta: {mom: variantes[0][1] for mom, variantes in momentos.items()}
     for dieta, momentos in RECETAS_SEMANALES.items()
 }
-
-OFFSETS_MOMENTO = {
-    "DESAYUNO": 0,
-    "ALMUERZO": 1,
-    "CENA": 2,
-    "MERIENDAS": 3,
-}
-
+OFFSETS_MOMENTO = {"DESAYUNO": 0, "ALMUERZO": 1, "CENA": 2, "MERIENDAS": 3}
 SUSTITUCIONES_RESTRICCION = {
     "lacteos": {"Leche": "Bebida de soya", "Yogur griego": "Semillas de chía", "Queso": "Palta"},
     "huevo": {"Huevos": "Tofu", "Claras de huevo": "Lentejas"},
@@ -1041,43 +1086,64 @@ def _buscar_cfg_ingrediente(nombre: str):
     return None
 
 
-def _estimar_ingrediente_persona(nombre: str, persona: dict, cantidad_previa: str = "", kcal_fija=None, precio_fijo=None) -> dict:
+def _estimar_ingrediente_persona(nombre: str, persona: dict, cantidad_previa: str = "", kcal_fija=None) -> dict:
     nom_adaptado = _adaptar_ingrediente_a_persona(nombre, persona.get("dieta", "Omnívora"), persona.get("restricciones", "Ninguna"))
     factor = _factor_porcion_persona(
         persona.get("peso_kg", 70.0), persona.get("estatura_cm", 170.0), persona.get("edad", 30),
         persona.get("sexo", "Hombre"), persona.get("objetivo", "Mantener peso"),
         persona.get("estrategia", "Equilibrado"), persona.get("actividad", "Moderada"),
     )
-    cfg = _buscar_cfg_ingrediente(nom_adaptado)
+    cfg = _buscar_cfg_ingrediente(nom_adaptado) or _detectar_perfil_comida(nom_adaptado)
     if cfg:
         unidad = cfg["unidad"]
         if unidad in ("ud", "porción"):
             cant_num = max(1, round(cfg["base"] * factor))
             cant_str = f"{cant_num} {unidad}{'s' if cant_num > 1 and unidad == 'ud' else ''}"
             kcal_est = int(kcal_fija) if kcal_fija is not None else round(cant_num * cfg.get("kcal_ud", 100))
-            precio_est = float(precio_fijo) if precio_fijo is not None else round(cant_num * cfg.get("precio_ud", 0.5), 2)
         elif unidad == "ml":
             cant_num = max(10, round((cfg["base"] * factor) / 10) * 10)
             cant_str = f"{cant_num} ml"
             kcal_est = int(kcal_fija) if kcal_fija is not None else round((cant_num / 100.0) * cfg.get("kcal_100ml", 60))
-            precio_est = float(precio_fijo) if precio_fijo is not None else round((cant_num / 100.0) * cfg.get("precio_100ml", 0.25), 2)
         else:
             cant_num = max(5, round((cfg["base"] * factor) / 5) * 5)
             cant_str = f"{cant_num} g"
             kcal_est = int(kcal_fija) if kcal_fija is not None else round((cant_num / 100.0) * cfg.get("kcal_100g", 140))
-            precio_est = float(precio_fijo) if precio_fijo is not None else round((cant_num / 100.0) * cfg.get("precio_100g", 0.45), 2)
     else:
         cant_num = max(50, round((120 * factor) / 5) * 5)
         cant_str = f"{cant_num} g"
         kcal_est = int(kcal_fija) if kcal_fija is not None else round(cant_num * 1.4)
-        precio_est = float(precio_fijo) if precio_fijo is not None else round((cant_num / 100.0) * 0.50, 2)
     return {
         "nombre": nom_adaptado,
         "cantidad": cantidad_previa.strip() if cantidad_previa else cant_str,
         "kcal": int(kcal_est),
-        "precio": round(float(precio_est), 2),
         "img": _imagen_ingrediente_uri(nom_adaptado),
     }
+
+
+def _calcular_kcal_alimento_libre(nombre: str, cantidad_val: float, unidad: str) -> int:
+    qty = max(0.0, float(cantidad_val or 0.0))
+    if qty <= 0:
+        return 0
+    cfg = _buscar_cfg_ingrediente(nombre) or _detectar_perfil_comida(nombre)
+    u = str(unidad or "g").strip().lower()
+    if cfg:
+        if u in ("ud", "uds", "unidad", "unidades"):
+            if "kcal_ud" in cfg:
+                return int(round(qty * cfg["kcal_ud"]))
+            return int(round(qty * cfg.get("kcal_100g", 120) * 0.6))
+        if u == "ml":
+            if "kcal_100ml" in cfg:
+                return int(round((qty / 100.0) * cfg["kcal_100ml"]))
+            return int(round((qty / 100.0) * cfg.get("kcal_100g", 100)))
+        if "kcal_100g" in cfg:
+            return int(round((qty / 100.0) * cfg["kcal_100g"]))
+        if "kcal_ud" in cfg:
+            return int(round((qty / 60.0) * cfg["kcal_ud"]))
+    if u in ("ud", "uds", "unidad", "unidades"):
+        return int(round(qty * 95))
+    if u == "ml":
+        return int(round((qty / 100.0) * 65))
+    return int(round((qty / 100.0) * 135))
 
 
 def _parsear_valor_unidad(cant_str: str):
@@ -1098,10 +1164,9 @@ def _normalizar_item_compra(item, idx: int = 0) -> dict:
             "nombre": nombre or "Alimento",
             "cantidad": str(item.get("cantidad", item.get("Cantidad", ""))).strip(),
             "kcal": item.get("kcal", None),
-            "precio": item.get("precio", None),
         }
     texto = str(item).strip()
-    return {"id": f"item_{idx}_{hash(texto + str(idx))}", "nombre": texto or "Alimento", "cantidad": "", "kcal": None, "precio": None}
+    return {"id": f"item_{idx}_{hash(texto + str(idx))}", "nombre": texto or "Alimento", "cantidad": "", "kcal": None}
 
 
 def _normalizar_lista_compra(lista_raw) -> list[dict]:
@@ -1110,59 +1175,27 @@ def _normalizar_lista_compra(lista_raw) -> list[dict]:
     return [n for idx, it in enumerate(lista_raw) if (n := _normalizar_item_compra(it, idx))["nombre"]]
 
 
-def _fusionar_en_lista_compra(lista_actual: list[dict], nuevos_items: list[dict]) -> list[dict]:
-    resultado = [dict(x) for x in _normalizar_lista_compra(lista_actual)]
-    indice_por_nombre = {item["nombre"].strip().lower(): i for i, item in enumerate(resultado)}
-    for nuevo in nuevos_items:
-        clave = nuevo["nombre"].strip().lower()
-        if not clave:
-            continue
-        if clave in indice_por_nombre:
-            existente = resultado[indice_por_nombre[clave]]
-            val_a, uni_a = _parsear_valor_unidad(existente.get("cantidad", ""))
-            val_b, uni_b = _parsear_valor_unidad(nuevo.get("cantidad", ""))
-            if val_a is not None and val_b is not None and uni_a == uni_b:
-                suma = val_a + val_b
-                existente["cantidad"] = f"{int(suma) if suma.is_integer() else round(suma, 1)} {uni_a}"
-            existente["kcal"] = int(existente.get("kcal") or 0) + int(nuevo.get("kcal") or 0)
-            existente["precio"] = round(float(existente.get("precio") or 0.0) + float(nuevo.get("precio") or 0.0), 2)
-        else:
-            st.session_state.compra_contador += 1
-            resultado.append({
-                "id": nuevo.get("id") or f"ing_{st.session_state.compra_contador}_{hash(clave)}",
-                "nombre": nuevo["nombre"].strip(),
-                "cantidad": nuevo.get("cantidad", ""),
-                "kcal": int(nuevo.get("kcal") or 0),
-                "precio": round(float(nuevo.get("precio") or 0.0), 2),
-            })
-            indice_por_nombre[clave] = len(resultado) - 1
-    return resultado
-
-
 def _persistir_lista_compra(lista_items: list[dict]):
     normalizada = _normalizar_lista_compra(lista_items)
     st.session_state.lista_compra = normalizada
-    if st.session_state.gmail_activo:
+    correo = str(st.session_state.get("gmail_activo") or "").strip().lower()
+    if correo:
+        db = _cargar_usuarios_db()
+        if correo in db:
+            db[correo]["lista_compra"] = normalizada
+            _guardar_usuarios_db(db)
         try:
-            guardar_lista_gmail(st.session_state.gmail_activo, [{"nombre": x["nombre"], "cantidad": x.get("cantidad", "")} for x in normalizada])
+            guardar_lista_gmail(correo, [{"nombre": x["nombre"], "cantidad": x.get("cantidad", "")} for x in normalizada])
         except Exception:
             pass
 
 
-# ==========================================
-# 2. PERFIL Y NAVEGACIÓN
-# ==========================================
-_autenticado_olimpo = bool(st.session_state.get("autenticado", False)) and (
-    st.session_state.get("auth_vista") != "cargando"
-)
-
 df_perfiles = cargar_perfiles()
 perfil_actual = None
 if st.session_state.gmail_activo and not df_perfiles.empty:
     m = df_perfiles[df_perfiles["Gmail"].astype(str).str.strip().str.lower() == st.session_state.gmail_activo]
     if not m.empty:
         perfil_actual = m.iloc[-1].to_dict()
-
 temp_p = st.session_state.get("temp_perfil", {})
 nombre_u = perfil_actual["Nombre"] if perfil_actual else temp_p.get("Nombre", "Usuario")
 edad_u = int(perfil_actual["Edad"]) if perfil_actual else int(temp_p.get("Edad", 30))
@@ -1173,16 +1206,18 @@ act_u = perfil_actual["Actividad"] if perfil_actual else temp_p.get("Actividad",
 obj_u = perfil_actual["Objetivo"] if perfil_actual else temp_p.get("Objetivo", "Reducir grasa")
 dieta_u = _normalizar_dieta_clave(perfil_actual["Dieta"] if perfil_actual else temp_p.get("Dieta", "Omnívora"))
 restr_u = perfil_actual["Restricciones"] if perfil_actual else temp_p.get("Restricciones", "Ninguna")
+enfermedades_u = temp_p.get("Enfermedades", [])
+if not isinstance(enfermedades_u, list):
+    enfermedades_u = [x.strip() for x in str(enfermedades_u).split(",") if x.strip()]
 pres_u = float(st.session_state.presupuesto_num)
 comidas_dia_u = int(st.session_state.comidas_dia_num)
 est_mac_u = perfil_actual.get("Estrategia macros", st.session_state.estrategia_macros) if perfil_actual else st.session_state.estrategia_macros
-
 persona_ctx = {
     "nombre": nombre_u, "edad": edad_u, "estatura_cm": est_u, "sexo": sexo_u,
     "peso_kg": peso_u, "actividad": act_u, "objetivo": obj_u, "dieta": dieta_u,
-    "restricciones": restr_u, "estrategia": est_mac_u, "presupuesto": pres_u,
+    "restricciones": restr_u, "enfermedades": enfermedades_u,
+    "estrategia": est_mac_u, "presupuesto": pres_u,
 }
-
 df_seg = cargar_seguimiento()
 pesos_u = []
 if st.session_state.gmail_activo and not df_seg.empty:
@@ -1192,45 +1227,7 @@ if st.session_state.gmail_activo and not df_seg.empty:
         if pesos_u:
             peso_u = pesos_u[-1]
 
-_autenticado_olimpo = bool(st.session_state.get("autenticado", False)) and (
-    st.session_state.get("auth_vista") != "cargando"
-)
 
-df_perfiles = cargar_perfiles()
-perfil_actual = None
-if st.session_state.gmail_activo and not df_perfiles.empty:
-    m = df_perfiles[df_perfiles["Gmail"].astype(str).str.strip().str.lower() == st.session_state.gmail_activo]
-    if not m.empty:
-        perfil_actual = m.iloc[-1].to_dict()
-
-temp_p = st.session_state.get("temp_perfil", {})
-nombre_u = perfil_actual["Nombre"] if perfil_actual else temp_p.get("Nombre", "Usuario")
-edad_u = int(perfil_actual["Edad"]) if perfil_actual else int(temp_p.get("Edad", 30))
-est_u = float(perfil_actual["Estatura (cm)"]) if perfil_actual else float(temp_p.get("Estatura (cm)", 173.0))
-sexo_u = perfil_actual["Sexo"] if perfil_actual else temp_p.get("Sexo", "Hombre")
-peso_u = float(perfil_actual["Peso (kg)"]) if perfil_actual else float(temp_p.get("Peso (kg)", 83.9))
-act_u = perfil_actual["Actividad"] if perfil_actual else temp_p.get("Actividad", "Moderada")
-obj_u = perfil_actual["Objetivo"] if perfil_actual else temp_p.get("Objetivo", "Reducir grasa")
-dieta_u = _normalizar_dieta_clave(perfil_actual["Dieta"] if perfil_actual else temp_p.get("Dieta", "Omnívora"))
-restr_u = perfil_actual["Restricciones"] if perfil_actual else temp_p.get("Restricciones", "Ninguna")
-pres_u = float(st.session_state.presupuesto_num)
-comidas_dia_u = int(st.session_state.comidas_dia_num)
-est_mac_u = perfil_actual.get("Estrategia macros", st.session_state.estrategia_macros) if perfil_actual else st.session_state.estrategia_macros
-
-persona_ctx = {
-    "nombre": nombre_u, "edad": edad_u, "estatura_cm": est_u, "sexo": sexo_u,
-    "peso_kg": peso_u, "actividad": act_u, "objetivo": obj_u, "dieta": dieta_u,
-    "restricciones": restr_u, "estrategia": est_mac_u, "presupuesto": pres_u,
-}
-
-df_seg = cargar_seguimiento()
-pesos_u = []
-if st.session_state.gmail_activo and not df_seg.empty:
-    sub_s = df_seg[df_seg["Gmail"].astype(str).str.strip().str.lower() == st.session_state.gmail_activo]
-    if not sub_s.empty:
-        pesos_u = [float(x) for x in pd.to_numeric(sub_s["Peso_kg"], errors="coerce").dropna().tolist()]
-        if pesos_u:
-            peso_u = pesos_u[-1]
 def calcular_plan_exacto_olimpo(perfil: dict, estrategia_macros: str = "Equilibrada") -> dict:
     peso = float(perfil.get("Peso (kg)", perfil.get("Peso", 70.0)) or 70.0)
     altura = float(perfil.get("Estatura (cm)", perfil.get("Altura", 170.0)) or 170.0)
@@ -1239,58 +1236,49 @@ def calcular_plan_exacto_olimpo(perfil: dict, estrategia_macros: str = "Equilibr
     estructura = str(perfil.get("Estructura", "Mesomorfo")).strip().lower()
     actividad = str(perfil.get("Actividad", "Moderada")).strip().lower()
     objetivo = str(perfil.get("Objetivo", "Ponerse en forma")).strip().lower()
-
+    enfermedades = perfil.get("Enfermedades", [])
+    if not isinstance(enfermedades, list):
+        enfermedades = [str(enfermedades)] if enfermedades else []
+    enf_txt = " ".join(str(e).lower() for e in enfermedades)
     if sexo.startswith("h"):
         tmb = (10.0 * peso) + (6.25 * altura) - (5.0 * edad) + 5.0
     elif sexo.startswith("m"):
         tmb = (10.0 * peso) + (6.25 * altura) - (5.0 * edad) - 161.0
     else:
         tmb = (10.0 * peso) + (6.25 * altura) - (5.0 * edad) - 78.0
-
-    factores_act = {
-        "sedentari": 1.2,
-        "liger": 1.375,
-        "moderad": 1.55,
-        "alt": 1.725,
-        "atleta": 1.9,
-    }
+    factores_act = {"sedentari": 1.2, "liger": 1.375, "moderad": 1.55, "alt": 1.725, "atleta": 1.9}
     factor_act = next((v for k, v in factores_act.items() if k in actividad), 1.55)
     tdee = tmb * factor_act
-
-    if "ecto" in estructura:
-        factor_est = 1.05
-    elif "endo" in estructura:
-        factor_est = 0.95
-    else:
-        factor_est = 1.0
-
+    factor_est = 1.05 if "ecto" in estructura else (0.95 if "endo" in estructura else 1.0)
     tdee_ajustado = tdee * factor_est
-
     if any(k in objetivo for k in ("bajar", "defin", "perder", "reducir", "grasa")):
         delta_kcal = -400
     elif any(k in objetivo for k in ("ganar", "masa", "volumen")):
         delta_kcal = 300
     else:
         delta_kcal = 0
-
+    if "diabetes" in enf_txt and delta_kcal > 0:
+        delta_kcal = 150
+    if "dislipidemia" in enf_txt and delta_kcal > 0:
+        delta_kcal = min(delta_kcal, 200)
     kcal_meta = max(1200, int(round(tdee_ajustado + delta_kcal)))
-
     estrategia = str(estrategia_macros).strip().lower()
-    if "alta" in estrategia and "prot" in estrategia:
+    if "diabetes" in enf_txt:
+        pct_p, pct_g = 0.30, 0.30
+    elif "dislipidemia" in enf_txt or "hipertens" in enf_txt:
+        pct_p, pct_g = 0.28, 0.25
+    elif "alta" in estrategia and "prot" in estrategia:
         pct_p, pct_g = 0.35, 0.25
     elif "baja" in estrategia and "carb" in estrategia:
         pct_p, pct_g = 0.35, 0.35
     else:
         pct_p, pct_g = 0.25, 0.25
-
     proteina_g = max(int(round(peso * 1.6)), int(round((kcal_meta * pct_p) / 4.0)))
     grasas_g = max(int(round(peso * 0.6)), int(round((kcal_meta * pct_g) / 9.0)))
-
     kcal_restantes = max(0, kcal_meta - (proteina_g * 4 + grasas_g * 9))
     carbos_g = int(round(kcal_restantes / 4.0))
-    fibra_g = max(25, int(round(kcal_meta / 1000.0 * 14)))
+    fibra_g = max(28 if ("diabetes" in enf_txt or "dislipidemia" in enf_txt) else 25, int(round(kcal_meta / 1000.0 * 14)))
     kcal_reales = (proteina_g * 4) + (carbos_g * 4) + (grasas_g * 9)
-
     return {
         "tmb": round(tmb, 1),
         "tdee": round(tdee_ajustado, 1),
@@ -1300,72 +1288,33 @@ def calcular_plan_exacto_olimpo(perfil: dict, estrategia_macros: str = "Equilibr
         "carbos_g": carbos_g,
         "grasa_g": grasas_g,
         "fibra_g": fibra_g,
+        "peso_saludable": round(22.0 * ((altura / 100.0) ** 2), 1),
     }
+
 
 perfil_efectivo = dict(temp_p)
 if perfil_actual:
     perfil_efectivo.update(perfil_actual)
 perfil_efectivo.update({
-    "Peso (kg)": peso_u,
-    "Estatura (cm)": est_u,
-    "Edad": edad_u,
-    "Sexo": sexo_u,
-    "Actividad": act_u,
-    "Objetivo": obj_u,
+    "Peso (kg)": peso_u, "Estatura (cm)": est_u, "Edad": edad_u,
+    "Sexo": sexo_u, "Actividad": act_u, "Objetivo": obj_u, "Enfermedades": enfermedades_u,
 })
-
 macros_hoy = calcular_plan_exacto_olimpo(perfil_efectivo, estrategia_macros=est_mac_u)
-st.session_state.kcal_meta_sesion = macros_hoy["kcal"]
-st.session_state.macros_meta_sesion = {
-    "proteina_g": macros_hoy["proteina_g"],
-    "carbohidratos_g": macros_hoy["carbos_g"],
-    "grasas_g": macros_hoy["grasa_g"],
-}
-kcal_meta, prot_meta, gras_meta, carb_meta, fibra_meta = (
-    macros_hoy["kcal"], macros_hoy["proteina_g"], macros_hoy["grasa_g"], macros_hoy["carbos_g"], macros_hoy["fibra_g"]
-)
-_p = perfil_efectivo
-_peso = float(_p.get("Peso (kg)") or _p.get("peso") or 70)
-_est = float(_p.get("Estatura (cm)") or _p.get("estatura") or 170)
-_edad = int(float(_p.get("Edad") or _p.get("edad") or 25))
-_sexo = str(_p.get("Sexo") or _p.get("sexo") or "Hombre")
-_act = str(_p.get("Actividad") or _p.get("actividad") or "Moderada")
-_obj = str(_p.get("Objetivo") or _p.get("objetivo") or "Mantenimiento")
-
-_tmb = (10 * _peso) + (6.25 * _est) - (5 * _edad) + (5 if _sexo.lower().startswith("h") else -161)
-_mult = {"sedentaria": 1.2, "ligera": 1.375, "moderada": 1.55, "alta": 1.725, "intensa": 1.9}.get(_act.lower().split()[0], 1.55)
-_tdee = _tmb * _mult
-_delta = -400 if "perder" in _obj.lower() or "déficit" in _obj.lower() or "deficits" in _obj.lower() else (350 if "ganar" in _obj.lower() or "masa" in _obj.lower() or "volumen" in _obj.lower() else 0)
-kcal_meta = max(1200, round(_tdee + _delta))
-
-_est_txt = str(locals().get("estrategia_mac", "Balanceada")).lower()
-if "alta" in _est_txt or "prote" in _est_txt:
-    prot_meta = round(_peso * 2.0)
-    gras_meta = round((kcal_meta * 0.25) / 9)
-elif "baja" in _est_txt or "low" in _est_txt or "carb" in _est_txt:
-    prot_meta = round(_peso * 1.8)
-    gras_meta = round((kcal_meta * 0.35) / 9)
-else:
-    prot_meta = round(_peso * 1.6)
-    gras_meta = round((kcal_meta * 0.28) / 9)
-
-carb_meta = max(0, round((kcal_meta - (prot_meta * 4) - (gras_meta * 9)) / 4))
-fibra_meta = max(14, round(kcal_meta / 1000 * 14))
-
-macros_hoy = {
-    "kcal": kcal_meta,
-    "proteina_g": prot_meta,
-    "carbos_g": carb_meta,
-    "grasa_g": gras_meta,
-    "fibra_g": fibra_meta,
-}
+kcal_meta = macros_hoy["kcal"]
+prot_meta = macros_hoy["proteina_g"]
+gras_meta = macros_hoy["grasa_g"]
+carb_meta = macros_hoy["carbos_g"]
+fibra_meta = macros_hoy["fibra_g"]
 st.session_state.kcal_meta_sesion = kcal_meta
 st.session_state.macros_meta_sesion = {
-    "proteinas_g": prot_meta,
-    "carbohidratos_g": carb_meta,
-    "grasas_g": gras_meta,
-    "fibra_g": fibra_meta,
+    "proteina_g": prot_meta, "proteinas_g": prot_meta,
+    "carbohidratos_g": carb_meta, "grasas_g": gras_meta, "fibra_g": fibra_meta,
 }
+_autenticado_olimpo = (
+    bool(st.session_state.get("autenticado", False))
+    and not bool(st.session_state.get("_forzar_logout", False))
+    and st.session_state.get("auth_vista") != "cargando"
+)
 if _autenticado_olimpo:
     nav_cols = st.columns([1.05, 1.25, 1.25, 1.35, 1.1, 0.95])
     for i, (clave_sec, etiqueta_btn) in enumerate([
@@ -1394,153 +1343,69 @@ if _autenticado_olimpo:
                 st.rerun()
 
 
-import hashlib
-import json
-import time
-from datetime import date
-from pathlib import Path
-import streamlit as st
-
-USUARIOS_DB_PATH = Path("olimpo_usuarios_db.json")
-
-
-def _hash_password(password: str, salt: str = "olimpo_nutri_2026") -> str:
-    return hashlib.sha256(f"{salt}:{password}".encode("utf-8")).hexdigest()
-
-
-def _cargar_usuarios_db() -> dict:
-    if USUARIOS_DB_PATH.exists():
-        try:
-            return json.loads(USUARIOS_DB_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
-    return {}
-
-
-def _guardar_usuarios_db(db: dict) -> None:
-    USUARIOS_DB_PATH.write_text(json.dumps(db, ensure_ascii=False, indent=2), encoding="utf-8")
-
 def _calcular_meta_y_macros(perfil: dict) -> tuple[int, dict]:
     plan = calcular_plan_exacto_olimpo(perfil)
-    macros = {
+    return plan["kcal"], {
         "proteina_g": plan["proteina_g"],
         "carbohidratos_g": plan["carbos_g"],
         "grasas_g": plan["grasa_g"],
     }
-    return plan["kcal"], macros
-def _calcular_meta_y_macros(perfil: dict) -> tuple[int, dict]:
-    peso = float(perfil.get("Peso (kg)", perfil.get("Peso", 70)) or 70)
-    altura = float(perfil.get("Estatura (cm)", perfil.get("Altura", 170)) or 170)
-    edad = int(perfil.get("Edad", 22) or 22)
-    sexo = str(perfil.get("Sexo", "Hombre")).strip().lower()
-    estructura = str(perfil.get("Estructura", "Mesomorfo")).strip().lower()
-    actividad = str(perfil.get("Actividad", "Moderada")).strip().lower()
-    objetivo = str(perfil.get("Objetivo", "Ponerse en forma")).strip().lower()
 
-    if sexo.startswith("h"):
-        tmb = (10 * peso) + (6.25 * altura) - (5 * edad) + 5
-    elif sexo.startswith("m"):
-        tmb = (10 * peso) + (6.25 * altura) - (5 * edad) - 161
-    else:
-        tmb = (10 * peso) + (6.25 * altura) - (5 * edad) - 78
 
-    factores_act = {
-        "sedentari": 1.2,
-        "liger": 1.375,
-        "moderad": 1.55,
-        "alt": 1.725,
-        "atleta": 1.9,
-    }
-    factor = next((v for k, v in factores_act.items() if k in actividad), 1.55)
-    tdee = tmb * factor
-
-    if "ecto" in estructura:
-        tdee *= 1.05
-    elif "endo" in estructura:
-        tdee *= 0.95
-
-    if any(k in objetivo for k in ("bajar", "defin", "perder", "reducir")):
-        kcal_meta = tdee - 400
-    elif any(k in objetivo for k in ("ganar", "masa")):
-        kcal_meta = tdee + 300
-    else:
-        kcal_meta = tdee
-
-    kcal_meta = max(1200, int(round(kcal_meta)))
-    macros = {
-        "proteina_g": int(round((kcal_meta * 0.25) / 4)),
-        "carbohidratos_g": int(round((kcal_meta * 0.50) / 4)),
-        "grasas_g": int(round((kcal_meta * 0.25) / 9)),
-    }
-    return kcal_meta, macros
-
-st.session_state.pop("_cerrando_sesion", None)
 def _activar_sesion_usuario(correo: str, registro: dict, recalcular_meta: bool = True) -> None:
-    perfil = dict(registro.get("perfil", {}))
-    if st.session_state.get("_cerrando_sesion") or not correo:
+    correo_norm = str(correo or "").strip().lower()
+    if not correo_norm:
         return
+    perfil = dict(registro.get("perfil", {}))
     if "Peso (kg)" not in perfil and "Peso" in perfil:
         perfil["Peso (kg)"] = perfil["Peso"]
     if "Estatura (cm)" not in perfil and "Altura" in perfil:
         perfil["Estatura (cm)"] = perfil["Altura"]
-
+    st.session_state["_forzar_logout"] = False
+    st.session_state["_sesion_hidratada"] = True
     st.session_state.autenticado = True
+    st.session_state.auth_vista = "login"
     st.session_state.en_planificador_entrada = False
-    st.session_state.gmail_activo = correo
+    st.session_state.gmail_activo = correo_norm
     st.session_state.temp_perfil = perfil
     st.session_state.fecha_sel = date.today()
     st.session_state.comidas_registradas = dict(registro.get("comidas_registradas", {}))
     st.session_state.comidas_kcal_registradas = dict(registro.get("comidas_kcal_registradas", {}))
-
+    if isinstance(registro.get("lista_compra"), list):
+        st.session_state.lista_compra = _normalizar_lista_compra(registro["lista_compra"])
     if recalcular_meta or "kcal_meta_sesion" not in st.session_state:
-        kcal_meta, macros_meta = _calcular_meta_y_macros(perfil)
-        st.session_state.kcal_meta_sesion = kcal_meta
-        st.session_state.macros_meta_sesion = macros_meta
-
-    if "_sincronizar_url_sesion" in globals():
-        _sincronizar_url_sesion()
+        kcal_meta_u, macros_meta_u = _calcular_meta_y_macros(perfil)
+        st.session_state.kcal_meta_sesion = kcal_meta_u
+        st.session_state.macros_meta_sesion = macros_meta_u
+    _sincronizar_url_sesion()
 
 
 def cerrar_sesion_olimpo() -> None:
     db = _cargar_usuarios_db()
-    correo_act = st.session_state.get("gmail_activo")
+    correo_act = str(st.session_state.get("gmail_activo") or "").strip().lower()
     if correo_act and correo_act in db:
         db[correo_act]["perfil"] = dict(st.session_state.get("temp_perfil", {}))
         db[correo_act]["comidas_registradas"] = dict(st.session_state.get("comidas_registradas", {}))
         db[correo_act]["comidas_kcal_registradas"] = dict(st.session_state.get("comidas_kcal_registradas", {}))
+        db[correo_act]["lista_compra"] = _normalizar_lista_compra(st.session_state.get("lista_compra", []))
         _guardar_usuarios_db(db)
-
     for k in (
-        "autenticado",
-        "gmail_activo",
-        "temp_perfil",
-        "kcal_meta_sesion",
-        "macros_meta_sesion",
-        "comidas_registradas",
-        "comidas_kcal_registradas",
-        "seccion_activa",
-        "seccion_antes_menu",
-        "vista_cajon",
-        "sub_hist",
-        "df_plot",
+        "autenticado", "gmail_activo", "temp_perfil", "kcal_meta_sesion", "macros_meta_sesion",
+        "comidas_registradas", "comidas_kcal_registradas", "lista_compra", "seccion_activa",
+        "seccion_antes_menu", "vista_cajon", "sub_hist", "df_plot", "_sesion_hidratada",
     ):
         st.session_state.pop(k, None)
-
+    st.session_state["_forzar_logout"] = True
     st.session_state["autenticado"] = False
+    st.session_state["auth_vista"] = "login"
+    st.session_state["en_planificador_entrada"] = True
     st.session_state["cajon_menu_abierto"] = False
     st.session_state["vista_cajon"] = "principal"
-
+    st.session_state["creador_ok"] = False
     try:
         st.query_params.clear()
     except Exception:
         pass
-
-    if "_sincronizar_url_sesion" in globals():
-        try:
-            _sincronizar_url_sesion()
-        except Exception:
-            pass
-
     st.rerun()
 
 
@@ -1558,192 +1423,93 @@ def _bloqueo_nav_css() -> str:
 def render_acceso_y_onboarding_olimpo() -> bool:
     st.session_state.setdefault("autenticado", False)
     st.session_state.setdefault("auth_vista", "login")
-
-    if st.session_state.autenticado and st.session_state.auth_vista != "cargando":
+    if st.session_state.autenticado and not st.session_state.get("_forzar_logout") and st.session_state.auth_vista != "cargando":
         return True
-
-    # Contenedor reservado para tapar cualquier barra superior previa si el gate quedó abajo
     gate_nav = st.empty()
     gate_nav.markdown(_bloqueo_nav_css(), unsafe_allow_html=True)
-
     st.markdown(
         """
         <style>
-        [data-testid="stWidgetLabel"],
-        [data-testid="stWidgetLabel"] p,
-        [data-testid="stWidgetLabel"] span,
+        [data-testid="stWidgetLabel"], [data-testid="stWidgetLabel"] p, [data-testid="stWidgetLabel"] span,
         label[data-testid="stWidgetLabel"] {
-            color: #e6c478 !important;
-            -webkit-text-fill-color: #e6c478 !important;
-            font-weight: 700 !important;
-            font-size: 0.92rem !important;
-            opacity: 1 !important;
+            color: #ffffff !important; -webkit-text-fill-color: #ffffff !important;
+            font-weight: 700 !important; font-size: 0.92rem !important; opacity: 1 !important;
         }
-        [data-testid="stTextInput"] > div > div,
-        [data-testid="stNumberInput"] > div > div,
-        [data-testid="stTextArea"] > div > div,
-        [data-testid="stSelectbox"] > div > div,
-        [data-testid="stSelectbox"] [data-baseweb="select"] > div,
-        [data-testid="stSelectbox"] [data-baseweb="select"] > div > div {
-            background-color: #0e1e15 !important;
-            border-color: rgba(230, 196, 120, 0.55) !important;
+        [data-testid="stTextInput"] > div > div, [data-testid="stNumberInput"] > div > div,
+        [data-testid="stTextArea"] > div > div, [data-testid="stSelectbox"] > div > div {
+            background-color: #0e1e15 !important; border-color: rgba(230, 196, 120, 0.55) !important;
         }
-        [data-testid="stTextInput"] input,
-        [data-testid="stNumberInput"] input,
-        [data-testid="stTextArea"] textarea,
-        [data-testid="stSelectbox"] [data-baseweb="select"] span,
-        [data-testid="stSelectbox"] [data-baseweb="select"] div,
-        [data-testid="stSelectbox"] input {
-            background-color: transparent !important;
-            color: #ffffff !important;
-            -webkit-text-fill-color: #ffffff !important;
-            opacity: 1 !important;
+        [data-testid="stTextInput"] input, [data-testid="stNumberInput"] input,
+        [data-testid="stTextArea"] textarea, [data-testid="stSelectbox"] span {
+            color: #ffffff !important; -webkit-text-fill-color: #ffffff !important;
         }
         [data-testid="stTextInput"] input::placeholder,
         [data-testid="stTextArea"] textarea::placeholder {
-            color: rgba(255, 255, 255, 0.72) !important;
-            -webkit-text-fill-color: rgba(255, 255, 255, 0.72) !important;
+            color: #ffffff !important; -webkit-text-fill-color: #ffffff !important; opacity: 0.85 !important;
         }
-        [data-testid="stTextInput"] button,
-        [data-testid="stTextInput"] [data-testid="InputInstructions"],
-        div[data-baseweb="input"] button,
-        [data-testid="stNumberInput"] button,
-        [data-testid="stNumberInput"] button:disabled {
-            background-color: #152b1e !important;
-            color: #e6c478 !important;
-            border-color: rgba(230, 196, 120, 0.45) !important;
-        }
-        [data-testid="stTextInput"] button svg,
-        div[data-baseweb="input"] button svg,
-        [data-testid="stNumberInput"] button svg,
-        [data-testid="stSelectbox"] svg {
-            color: #e6c478 !important;
-            fill: #e6c478 !important;
-        }
-        div[data-baseweb="input"]:focus-within,
-        div[data-baseweb="select"]:focus-within > div,
-        [data-testid="stNumberInput"] > div > div:focus-within,
-        [data-testid="stTextArea"] > div > div:focus-within {
-            border-color: #e6c478 !important;
-            box-shadow: 0 0 0 1px #e6c478 !important;
-        }
-        input:-webkit-autofill,
-        input:-webkit-autofill:hover,
-        input:-webkit-autofill:focus,
-        textarea:-webkit-autofill {
-            -webkit-box-shadow: 0 0 0 1000px #0e1e15 inset !important;
-            -webkit-text-fill-color: #ffffff !important;
-            caret-color: #e6c478 !important;
-            transition: background-color 9999s ease-in-out 0s;
-        }
-        [data-baseweb="popover"] ul,
-        [data-baseweb="menu"],
-        ul[role="listbox"] {
-            background-color: #122419 !important;
-            border: 1px solid rgba(230, 196, 120, 0.55) !important;
-        }
-        li[role="option"] {
-            background-color: #122419 !important;
-            color: #ffffff !important;
-        }
-        li[role="option"]:hover,
-        li[aria-selected="true"] {
-            background-color: #244732 !important;
-            color: #e6c478 !important;
-        }
-        button[kind="primary"],
-        [data-testid="stBaseButton-primary"] {
+        button[kind="primary"], [data-testid="stBaseButton-primary"] {
             background: linear-gradient(135deg, #e6c478 0%, #c49a45 100%) !important;
-            color: #0e1e15 !important;
-            -webkit-text-fill-color: #0e1e15 !important;
-            border: none !important;
-            font-weight: 800 !important;
+            color: #0e1e15 !important; -webkit-text-fill-color: #0e1e15 !important;
+            border: none !important; font-weight: 800 !important;
         }
         </style>
         <div style="text-align:center;padding:18px 12px 12px 12px;">
-            <div style="color:#e6c478;letter-spacing:0.22em;font-size:0.82rem;font-weight:700;">
-                ⚡ CAMPAMENTO DEL RENDIMIENTO ⚡
-            </div>
-            <div style="font-family:'Cinzel',serif;color:#e6c478;font-size:2.4rem;font-weight:800;margin:4px 0;">
-                OLIMPO NUTRI
-            </div>
-            <div style="color:#e6c478;letter-spacing:0.18em;font-size:0.78rem;font-weight:700;margin-bottom:8px;">
-                NUTRICIÓN · SALUD · EQUILIBRIO
-            </div>
-            <div style="color:#eef5ef;font-style:italic;font-size:0.95rem;max-width:720px;margin:0 auto;">
-                Alimenta tu mejor versión. Inicia sesión con tu cuenta o crea una nueva para calcular tu plan.
+            <div style="color:#f2d58b;letter-spacing:0.22em;font-size:0.82rem;font-weight:700;">⚡ CAMPAMENTO DEL RENDIMIENTO ⚡</div>
+            <div style="font-family:'Cinzel',serif;color:#f2d58b;font-size:2.4rem;font-weight:800;margin:4px 0;">OLIMPO NUTRI</div>
+            <div style="color:#f2d58b;letter-spacing:0.18em;font-size:0.78rem;font-weight:700;margin-bottom:8px;">NUTRICIÓN · SALUD · EQUILIBRIO</div>
+            <div style="color:#ffffff;font-style:italic;font-size:0.95rem;max-width:720px;margin:0 auto;">
+                Inicia sesión con tu cuenta o crea una nueva para calcular tu plan.
             </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
-
     db = _cargar_usuarios_db()
-
     if st.session_state.auth_vista == "cargando":
         borrador = st.session_state.get("registro_borrador", {})
         correo = borrador.get("correo", "")
         perfil = borrador.get("perfil", {})
-
         _, col_load, _ = st.columns([1, 2.2, 1])
         with col_load:
             with st.container(border=True):
-                st.markdown(
-                    """
-                    <div style="text-align:center;padding:8px 4px;">
-                        <div style="font-family:'Cinzel',serif;color:#e6c478;font-size:1.45rem;font-weight:800;margin-bottom:6px;">
-                            ⚡ Calculando tu plan nutricional
-                        </div>
-                        <div style="color:#d6e2d9;font-size:0.92rem;margin-bottom:12px;">
-                            Procesando TMB/TDEE, estructura corporal, objetivo y propósito...
-                        </div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
+                st.markdown("<div style='font-family:Cinzel,serif;color:#f2d58b;font-size:1.45rem;font-weight:800;text-align:center;'>⚡ Calculando tu plan nutricional</div>", unsafe_allow_html=True)
                 barra = st.progress(0)
                 estado = st.empty()
                 for pct, msg in [
                     (25, "Leyendo peso, altura y sexo..."),
-                    (55, "Ajustando por estructura corporal y actividad..."),
-                    (85, "Calculando calorías y macros para tu meta..."),
-                    (100, "¡Listo! Abriendo OLIMPO NUTRI..."),
+                    (55, "Ajustando por actividad y condiciones de salud..."),
+                    (85, "Calculando calorías y macros..."),
+                    (100, "Plan listo."),
                 ]:
                     estado.caption(msg)
                     barra.progress(pct)
-                    time.sleep(0.35)
-
-        kcal_meta, macros_meta = _calcular_meta_y_macros(perfil)
+                    time.sleep(0.25)
+        kcal_meta_u, macros_meta_u = _calcular_meta_y_macros(perfil)
         registro = {
             "password_hash": borrador["password_hash"],
             "perfil": perfil,
             "comidas_registradas": {},
             "comidas_kcal_registradas": {},
+            "lista_compra": [],
         }
         db[correo] = registro
         _guardar_usuarios_db(db)
         _activar_sesion_usuario(correo, registro, recalcular_meta=True)
-        st.session_state.kcal_meta_sesion = kcal_meta
-        st.session_state.macros_meta_sesion = macros_meta
+        st.session_state.kcal_meta_sesion = kcal_meta_u
+        st.session_state.macros_meta_sesion = macros_meta_u
         st.session_state.seccion_activa = "Inicio"
         st.session_state.auth_vista = "login"
         st.session_state.pop("registro_borrador", None)
         st.rerun()
-
     if st.session_state.auth_vista == "login":
         _, col_mid, _ = st.columns([1, 2.1, 1])
         with col_mid:
             with st.container(border=True):
-                st.markdown(
-                    "<div style='font-size:1.35rem;font-weight:800;color:#ffffff;margin-bottom:8px;'>"
-                    "Acceso de cuenta</div>",
-                    unsafe_allow_html=True,
-                )
+                st.markdown("<div style='font-size:1.35rem;font-weight:800;color:#ffffff;margin-bottom:8px;'>Acceso de cuenta</div>", unsafe_allow_html=True)
                 with st.form("form_login_olimpo"):
-                    correo_in = st.text_input("Correo", placeholder="usuario")
+                    correo_in = st.text_input("Correo", placeholder="correo@ejemplo.com")
                     pass_in = st.text_input("Contraseña", type="password", placeholder="Tu contraseña")
                     entrar_btn = st.form_submit_button("Iniciar sesión", type="primary", use_container_width=True)
-
                 if entrar_btn:
                     correo_norm = correo_in.strip().lower()
                     registro = db.get(correo_norm)
@@ -1753,38 +1519,67 @@ def render_acceso_y_onboarding_olimpo() -> bool:
                         st.warning("No existe una cuenta con ese correo. Pulsa 'Crear cuenta' abajo.")
                     elif registro.get("password_hash") != _hash_password(pass_in):
                         st.error("Contraseña incorrecta.")
-                        st.session_state.pop("_cerrando_sesion", None)
-                        _activar_sesion_usuario(correo, registro, recalcular_meta=True)
                     else:
                         _activar_sesion_usuario(correo_norm, registro, recalcular_meta=True)
                         st.session_state.seccion_activa = "Inicio"
                         st.rerun()
-
                 st.divider()
                 if st.button("Crear cuenta", use_container_width=True, key="btn_ir_crear_cuenta"):
                     st.session_state.auth_vista = "registro"
                     st.rerun()
         return False
-
     _, col_reg, _ = st.columns([0.5, 3.0, 0.5])
     with col_reg:
         with st.container(border=True):
             st.markdown(
-                "<div style='font-family:Cinzel,serif;color:#e6c478;font-size:1.35rem;font-weight:800;'>"
-                "Crear cuenta</div>",
+                """
+                <style>
+                div[data-testid="stForm"] [data-testid="stSelectbox"],
+                div[data-testid="stForm"] [data-testid="stSelectbox"] *,
+                div[data-testid="stForm"] [data-testid="stSelectbox"] [data-baseweb="select"] > div,
+                div[data-testid="stForm"] [data-testid="stSelectbox"] [data-baseweb="select"] > div > div,
+                div[data-testid="stForm"] [data-testid="stSelectbox"] [data-baseweb="select"] > div > div > div,
+                div[data-testid="stForm"] [data-testid="stSelectbox"] [data-baseweb="select"] input,
+                div[data-testid="stForm"] [data-testid="stSelectbox"] [data-baseweb="select"] [class*="css-"],
+                div[data-testid="stForm"] [data-testid="stSelectbox"] [class*="valueContainer"] *,
+                div[data-testid="stForm"] [data-testid="stSelectbox"] [class*="singleValue"],
+                div[data-testid="stForm"] [data-testid="stSelectbox"] [class*="placeholder"],
+                div[data-testid="stForm"] [data-testid="stSelectbox"] span,
+                div[data-testid="stForm"] [data-testid="stNumberInput"] input,
+                div[data-testid="stForm"] [data-testid="stNumberInput"] button,
+                div[data-testid="stForm"] [data-testid="stNumberInput"] button svg,
+                div[data-testid="stForm"] [data-testid="stTextInput"] input {
+                    color: #ffffff !important;
+                    -webkit-text-fill-color: #ffffff !important;
+                    opacity: 1 !important;
+                }
+                div[data-testid="stForm"] [data-testid="stSelectbox"] [data-baseweb="select"] svg,
+                div[data-testid="stForm"] [data-testid="stNumberInput"] svg {
+                    fill: #ffffff !important;
+                    color: #ffffff !important;
+                    opacity: 1 !important;
+                }
+                div[data-baseweb="popover"] li,
+                div[data-baseweb="popover"] li *,
+                ul[role="listbox"] li,
+                ul[role="listbox"] li * {
+                    color: #ffffff !important;
+                    -webkit-text-fill-color: #ffffff !important;
+                    background-color: #0e1e15 !important;
+                }
+                </style>
+                """,
                 unsafe_allow_html=True,
             )
-            st.caption("")
-
+            st.markdown("<div style='font-family:Cinzel,serif;color:#ffffff;font-size:1.35rem;font-weight:800;'>Crear cuenta</div>", unsafe_allow_html=True)
             with st.form("form_registro_olimpo"):
                 c1, c2, c3 = st.columns(3)
                 with c1:
                     nombre_reg = st.text_input("Nombre", placeholder="Tu nombre")
                 with c2:
-                    correo_reg = st.text_input("Correo ", placeholder="nuevo")
+                    correo_reg = st.text_input("Correo", placeholder="correo@ejemplo.com")
                 with c3:
                     pass_reg = st.text_input("Contraseña", type="password", placeholder="Mínimo 6 caracteres")
-
                 f1, f2, f3, f4 = st.columns(4)
                 with f1:
                     sexo_reg = st.selectbox("Sexo", ["Hombre", "Mujer", "Otro"])
@@ -1794,31 +1589,26 @@ def render_acceso_y_onboarding_olimpo() -> bool:
                     peso_reg = st.number_input("Peso (kg)", min_value=35.0, max_value=250.0, value=70.0, step=0.5)
                 with f4:
                     altura_reg = st.number_input("Altura (cm)", min_value=120.0, max_value=230.0, value=172.0, step=1.0)
-
                 g1, g2, g3 = st.columns(3)
                 with g1:
                     estructura_reg = st.selectbox("Estructura del cuerpo", ["Ectomorfo", "Mesomorfo", "Endomorfo"], index=1)
                 with g2:
-                    actividad_reg = st.selectbox(
-                        "Nivel de actividad",
-                        ["Sedentario", "Ligero", "Moderado", "Alto", "Atleta"],
-                        index=2,
-                    )
+                    actividad_reg = st.selectbox("Nivel de actividad", ["Sedentario", "Ligero", "Moderado", "Alto", "Atleta"], index=2)
                 with g3:
-                    objetivo_reg = st.selectbox(
-                        "Meta que quieres alcanzar",
-                        ["Bajar de peso", "Ponerse en forma", "Ganar masa"],
-                        index=1,
-                    )
-
-                proposito_reg = st.text_area(
-                    "Tu propósito",
-                    placeholder="Ej. Bajar grasa sin perder fuerza o mantener constancia en el gym",
-                    height=70,
-                )
-
+                    objetivo_reg = st.selectbox("Meta que quieres alcanzar", ["Bajar de peso", "Ponerse en forma", "Ganar masa"], index=1)
+                st.markdown("<div style='color:#ffffff;font-weight:700;margin-top:8px;'>Condiciones de salud / enfermedades</div>", unsafe_allow_html=True)
+                e1, e2, e3, e4 = st.columns(4)
+                with e1:
+                    enf_dbt2 = st.checkbox("Diabetes tipo 2", key="reg_enf_dbt2")
+                with e2:
+                    enf_hta = st.checkbox("Hipertensión arterial", key="reg_enf_hta")
+                with e3:
+                    enf_dlp = st.checkbox("Dislipidemias", key="reg_enf_dlp")
+                with e4:
+                    enf_otra_chk = st.checkbox("Otra", key="reg_enf_otra_chk")
+                enf_otra_txt = st.text_input("Especificar otra enfermedad", placeholder="Ej. Hipotiroidismo, resistencia a la insulina...")
+                proposito_reg = st.text_area("Tu propósito", placeholder="Ej. Bajar grasa sin perder fuerza o mantener constancia en el gym", height=70)
                 listo_btn = st.form_submit_button("Listo", type="primary", use_container_width=True)
-
             if listo_btn:
                 correo_norm = correo_reg.strip().lower()
                 if not correo_norm or "@" not in correo_norm:
@@ -1827,7 +1617,18 @@ def render_acceso_y_onboarding_olimpo() -> bool:
                     st.error("La contraseña debe tener al menos 6 caracteres.")
                 elif correo_norm in db:
                     st.warning("Ese correo ya está registrado. Vuelve a Iniciar sesión.")
+                elif enf_otra_chk and not enf_otra_txt.strip():
+                    st.error("Escribe cuál es la otra enfermedad.")
                 else:
+                    enfermedades_sel = []
+                    if enf_dbt2:
+                        enfermedades_sel.append("Diabetes tipo 2")
+                    if enf_hta:
+                        enfermedades_sel.append("Hipertensión arterial")
+                    if enf_dlp:
+                        enfermedades_sel.append("Dislipidemias")
+                    if enf_otra_chk and enf_otra_txt.strip():
+                        enfermedades_sel.append(enf_otra_txt.strip())
                     st.session_state.registro_borrador = {
                         "correo": correo_norm,
                         "password_hash": _hash_password(pass_reg),
@@ -1840,32 +1641,24 @@ def render_acceso_y_onboarding_olimpo() -> bool:
                             "Estructura": estructura_reg,
                             "Actividad": actividad_reg,
                             "Objetivo": objetivo_reg,
+                            "Enfermedades": enfermedades_sel,
                             "Proposito": proposito_reg.strip(),
                         },
                     }
                     st.session_state.auth_vista = "cargando"
                     st.rerun()
-
             if st.button("← Atrás (Ya tengo cuenta)", use_container_width=True, key="btn_volver_login"):
                 st.session_state.auth_vista = "login"
                 st.rerun()
-
     return False
 
 
-# Bloqueo definitivo: corta la app antes de cualquier menú si no está autenticado
 if not render_acceso_y_onboarding_olimpo():
     st.stop()
-# ==========================================
-# 3. CAJÓN MENÚ
-# ==========================================
 if st.session_state.cajon_menu_abierto:
     with st.container(border=True):
         if st.session_state.gmail_activo:
-            st.markdown(
-                f"<div class='estado-chip'>📧 {st.session_state.gmail_activo} · 💵 ${pres_u:.2f}/día · 🎯 {est_mac_u}</div>",
-                unsafe_allow_html=True,
-            )
+            st.markdown(f"<div class='estado-chip'>📧 {st.session_state.gmail_activo} · 💵 ${pres_u:.2f}/día · 🎯 {est_mac_u}</div>", unsafe_allow_html=True)
         ch1, ch2 = st.columns([0.88, 0.12])
         with ch1:
             st.markdown(f"### ⚡ OLIMPO NUTRI · {nombre_u} · Dieta {dieta_u}")
@@ -1874,25 +1667,16 @@ if st.session_state.cajon_menu_abierto:
                 st.session_state.cajon_menu_abierto = False
                 _sincronizar_url_sesion()
                 st.rerun()
-
         if st.session_state.vista_cajon == "principal":
             c1, c2, c3, c4, c5 = st.columns(5)
             with c1:
-                if st.button(" Cerrar sesión", use_container_width=True):
-                    st.session_state.gmail_activo = ""
-                    st.session_state["_sesion_hidratada"] = False
-                    st.session_state.creador_ok = False
-                    st.session_state.cajon_menu_abierto = False
-                    st.session_state.en_planificador_entrada = True
-                    _sincronizar_url_sesion()
-                    st.rerun()
+                if st.button("Cerrar sesión", key="btn_cerrar_sesion_drawer", use_container_width=True):
+                    cerrar_sesion_olimpo()
             with c2:
-                if st.button(" Cambiar cuenta", use_container_width=True):
-                    st.session_state.en_planificador_entrada = True
-                    st.session_state.cajon_menu_abierto = False
-                    st.rerun()
+                if st.button("Cambiar cuenta", key="btn_cambiar_cuenta_drawer", use_container_width=True):
+                    cerrar_sesion_olimpo()
             with c3:
-                if st.button(" Mi perfil", use_container_width=True):
+                if st.button("Mi perfil", key="btn_mi_perfil_drawer", use_container_width=True):
                     st.session_state.vista_cajon = "cuenta"
                     st.rerun()
         elif st.session_state.vista_cajon == "cuenta":
@@ -1921,10 +1705,7 @@ if st.session_state.cajon_menu_abierto:
                         "Kcal objetivo": kcal_meta, "Peso saludable": macros_hoy["peso_saludable"],
                     }, evento="actualizar_perfil")
                 _sincronizar_url_sesion()
-                st.rerun()    
-# ==========================================
-# 4. SECCIONES PRINCIPALES
-# ==========================================
+                st.rerun()
 else:
     seccion = st.session_state.seccion_activa
     momentos_dia = ["DESAYUNO", "ALMUERZO", "CENA", "MERIENDAS"][: max(2, min(4, comidas_dia_u))]
@@ -1932,16 +1713,13 @@ else:
     def _receta_momento_dia(momento: str, fecha_obj: date, usadas: set | None = None) -> dict:
         mapa_dieta = RECETAS_SEMANALES.get(dieta_u) or RECETAS_SEMANALES["Omnívora"]
         variantes = list(mapa_dieta.get(momento) or RECETAS_SEMANALES["Omnívora"]["ALMUERZO"])
-
         if len(variantes) < 7:
             for otro_mom, lista_otro in mapa_dieta.items():
                 if otro_mom != momento:
                     variantes.extend(lista_otro)
-
         extra_idx = int(st.session_state.get(f"idx_{fecha_obj.isoformat()}_{momento}", 0))
         base_idx = (fecha_obj.toordinal() + OFFSETS_MOMENTO.get(momento, 0) + extra_idx) % len(variantes)
         ordenadas = variantes[base_idx:] + variantes[:base_idx]
-
         elegida = None
         if usadas is not None:
             for item in ordenadas:
@@ -1952,57 +1730,34 @@ else:
                     usadas.add(titulo_c.strip().lower())
                     usadas.add(firma)
                     break
-
         if elegida is None:
             elegida = ordenadas[0]
-
         titulo, base_ings, prep = elegida
         ings = [_estimar_ingrediente_persona(ing, persona_ctx) for ing in base_ings]
         return {"titulo": titulo, "ingredientes": ings, "preparacion": prep}
 
     if seccion == "Inicio":
-        from datetime import timedelta
-
         st.session_state.setdefault("comidas_registradas", {})
         st.session_state.setdefault("comidas_kcal_registradas", {})
         st.session_state.setdefault("fecha_sel", date.today())
-
         fecha_hoy_real = date.today()
         fecha_ayer_inicio = fecha_hoy_real - timedelta(days=1)
         fecha_manana_inicio = fecha_hoy_real + timedelta(days=1)
-
         fecha_actual_inicio = st.session_state.fecha_sel
         if isinstance(fecha_actual_inicio, str):
             fecha_actual_inicio = date.fromisoformat(fecha_actual_inicio)
             st.session_state.fecha_sel = fecha_actual_inicio
-
         d1, d2, d3, d4 = st.columns([1, 1, 1, 1.35])
         nuevo_dia = None
         with d1:
-            if st.button(
-                "Ayer",
-                type="primary" if fecha_actual_inicio == fecha_ayer_inicio else "secondary",
-                use_container_width=True,
-                key="btn_dia_ayer_inicio",
-            ):
+            if st.button("Ayer", type="primary" if fecha_actual_inicio == fecha_ayer_inicio else "secondary", use_container_width=True, key="btn_dia_ayer_inicio"):
                 nuevo_dia = fecha_ayer_inicio
         with d2:
-            if st.button(
-                "Hoy",
-                type="primary" if fecha_actual_inicio == fecha_hoy_real else "secondary",
-                use_container_width=True,
-                key="btn_dia_hoy_inicio",
-            ):
+            if st.button("Hoy", type="primary" if fecha_actual_inicio == fecha_hoy_real else "secondary", use_container_width=True, key="btn_dia_hoy_inicio"):
                 nuevo_dia = fecha_hoy_real
         with d3:
-            if st.button(
-                "Mañana",
-                type="primary" if fecha_actual_inicio == fecha_manana_inicio else "secondary",
-                use_container_width=True,
-                key="btn_dia_manana_inicio",
-            ):
+            if st.button("Mañana", type="primary" if fecha_actual_inicio == fecha_manana_inicio else "secondary", use_container_width=True, key="btn_dia_manana_inicio"):
                 nuevo_dia = fecha_manana_inicio
-
         if nuevo_dia is not None and nuevo_dia != fecha_actual_inicio:
             st.session_state.fecha_sel = nuevo_dia
             try:
@@ -2010,23 +1765,13 @@ else:
             except Exception:
                 pass
             st.rerun()
-
         fecha_iso_inicio = fecha_actual_inicio.isoformat()
         objetivo_actual = st.session_state.temp_perfil.get("Objetivo", "Ganar masa")
         usuario_chip = st.session_state.get("gmail_activo") or st.session_state.temp_perfil.get("Nombre", "Atleta")
-
         with d4:
-            st.markdown(
-                f"<div class='estado-chip' style='margin:4px 0;width:100%;justify-content:center;'>👤 {usuario_chip} · {fecha_iso_inicio}</div>",
-                unsafe_allow_html=True,
-            )
-
+            st.markdown(f"<div class='estado-chip' style='margin:4px 0;width:100%;justify-content:center;'>👤 {usuario_chip} · {fecha_iso_inicio}</div>", unsafe_allow_html=True)
         dia_kcal_actual = st.session_state.comidas_kcal_registradas.get(fecha_iso_inicio, {})
-        if not dia_kcal_actual and isinstance(st.session_state.get("kcal_por_dia"), dict):
-            dia_kcal_actual = st.session_state["kcal_por_dia"].get(fecha_iso_inicio, {})
-
         usadas_hoy = set(st.session_state.comidas_registradas.get(fecha_iso_inicio, []))
-
         kcal_meta_int = max(1, int(kcal_meta))
         if isinstance(dia_kcal_actual, dict):
             kcal_consumidas_hoy = int(sum(float(v) for v in dia_kcal_actual.values() if isinstance(v, (int, float))))
@@ -2034,26 +1779,21 @@ else:
             kcal_consumidas_hoy = int(dia_kcal_actual)
         else:
             kcal_consumidas_hoy = 0
-
         kcal_restantes = max(0, kcal_meta_int - kcal_consumidas_hoy)
         pct_kcal_inicio = max(0, min(100, int(round((kcal_consumidas_hoy / kcal_meta_int) * 100))))
         deg_anillo = int(round((pct_kcal_inicio / 100.0) * 360))
-
         if kcal_consumidas_hoy > 0:
             prot_g = int(round((kcal_consumidas_hoy * 0.25) / 4))
             carb_g = int(round((kcal_consumidas_hoy * 0.50) / 4))
             gras_g = int(round((kcal_consumidas_hoy * 0.25) / 9))
         else:
             prot_g = carb_g = gras_g = 0
-
         meta_prot = max(1, int(round((kcal_meta_int * 0.25) / 4)))
         meta_carb = max(1, int(round((kcal_meta_int * 0.50) / 4)))
         meta_gras = max(1, int(round((kcal_meta_int * 0.25) / 9)))
-
         pct_carb_bar = max(0, min(100, int(round(carb_g * 100 / meta_carb))))
         pct_prot_bar = max(0, min(100, int(round(prot_g * 100 / meta_prot))))
         pct_gras_bar = max(0, min(100, int(round(gras_g * 100 / meta_gras))))
-
         st.markdown(
             f"""
             <div class="olimpo-hero-wrap" style="padding-bottom:36px;margin-bottom:24px;">
@@ -2061,7 +1801,7 @@ else:
                     <div>
                         <div class="olimpo-hero-kicker">⚡ OLIMPO NUTRI · DIARIO</div>
                         <div class="olimpo-hero-title">Planes de alimentación /<span>{objetivo_actual}</span></div>
-                    </div> 
+                    </div>
                 </div>
             </div>
             <div class="olimpo-kcal-float" style="margin:-68px auto 18px auto;max-width:560px;">
@@ -2069,34 +1809,22 @@ else:
                     <div style="width:128px;height:128px;border-radius:50%;display:grid;place-items:center;background:conic-gradient(#e6c478 {deg_anillo}deg, rgba(230,196,120,0.16) 0deg);">
                         <div style="width:104px;height:104px;border-radius:50%;background:#102016;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;">
                             <div class="olimpo-kcal-num" style="font-size:1.55rem;">{kcal_restantes}</div>
-                            <div style="font-size:0.7rem;color:#e6c478;font-weight:700;">kcal restantes</div>
+                            <div style="font-size:0.7rem;color:#f2d58b;font-weight:700;">kcal restantes</div>
                             <div style="font-size:0.68rem;color:#ffffff;">{kcal_consumidas_hoy} consumidas</div>
                         </div>
                     </div>
                     <div style="flex:1;min-width:210px;">
                         <div style="margin-bottom:9px;">
-                            <div style="display:flex;justify-content:space-between;font-size:0.78rem;color:#ffffff;font-weight:700;">
-                                <span>CARBS</span><span>{carb_g}g / {meta_carb}g</span>
-                            </div>
-                            <div class="olimpo-kcal-bar" style="margin:4px 0 0 0;height:7px;">
-                                <div class="olimpo-kcal-fill" style="width:{pct_carb_bar}%;"></div>
-                            </div>
+                            <div style="display:flex;justify-content:space-between;font-size:0.78rem;color:#ffffff;font-weight:700;"><span>CARBS</span><span>{carb_g}g / {meta_carb}g</span></div>
+                            <div class="olimpo-kcal-bar" style="margin:4px 0 0 0;height:7px;"><div class="olimpo-kcal-fill" style="width:{pct_carb_bar}%;"></div></div>
                         </div>
                         <div style="margin-bottom:9px;">
-                            <div style="display:flex;justify-content:space-between;font-size:0.78rem;color:#ffffff;font-weight:700;">
-                                <span>PROTEÍNA</span><span>{prot_g}g / {meta_prot}g</span>
-                            </div>
-                            <div class="olimpo-kcal-bar" style="margin:4px 0 0 0;height:7px;">
-                                <div class="olimpo-kcal-fill" style="width:{pct_prot_bar}%;"></div>
-                            </div>
+                            <div style="display:flex;justify-content:space-between;font-size:0.78rem;color:#ffffff;font-weight:700;"><span>PROTEÍNA</span><span>{prot_g}g / {meta_prot}g</span></div>
+                            <div class="olimpo-kcal-bar" style="margin:4px 0 0 0;height:7px;"><div class="olimpo-kcal-fill" style="width:{pct_prot_bar}%;"></div></div>
                         </div>
                         <div>
-                            <div style="display:flex;justify-content:space-between;font-size:0.78rem;color:#ffffff;font-weight:700;">
-                                <span>GRASA</span><span>{gras_g}g / {meta_gras}g</span>
-                            </div>
-                            <div class="olimpo-kcal-bar" style="margin:4px 0 0 0;height:7px;">
-                                <div class="olimpo-kcal-fill" style="width:{pct_gras_bar}%;"></div>
-                            </div>
+                            <div style="display:flex;justify-content:space-between;font-size:0.78rem;color:#ffffff;font-weight:700;"><span>GRASA</span><span>{gras_g}g / {meta_gras}g</span></div>
+                            <div class="olimpo-kcal-bar" style="margin:4px 0 0 0;height:7px;"><div class="olimpo-kcal-fill" style="width:{pct_gras_bar}%;"></div></div>
                         </div>
                     </div>
                 </div>
@@ -2104,7 +1832,6 @@ else:
             """,
             unsafe_allow_html=True,
         )
-
         b1, b2, b3 = st.columns(3)
         with b1:
             if st.button("📋 Ver Menú semanal", use_container_width=True, key="btn_ir_menu_inicio"):
@@ -2121,87 +1848,27 @@ else:
                 st.session_state.seccion_activa = "Lista de la compra"
                 _sincronizar_url_sesion()
                 st.rerun()
-
-        columnas_comidas = [
-            ("Desayuno", "DESAYUNO", "🌅"),
-            ("Comida", "ALMUERZO", "🍽️"),
-            ("Aperitivos", "MERIENDAS", "🥜"),
-            ("Cena", "CENA", "🌙"),
-        ]
+        columnas_comidas = [("Desayuno", "DESAYUNO", "🌅"), ("Comida", "ALMUERZO", "🍽️"), ("Aperitivos", "MERIENDAS", "🥜"), ("Cena", "CENA", "🌙")]
         cols_ui = st.columns(4)
-
         for col_ui, (titulo_col, momento_key, icono_col) in zip(cols_ui, columnas_comidas):
             with col_ui:
                 st.markdown(f"<div class='olimpo-col-title'>{icono_col} {titulo_col}</div>", unsafe_allow_html=True)
                 receta_info = _receta_momento_dia(momento_key, fecha_actual_inicio, None)
-                raw_ings = (
-                    receta_info.get("ingredientes", [])
-                    if isinstance(receta_info, dict)
-                    else (receta_info[1] if len(receta_info) > 1 else [])
-                )
-
+                raw_ings = receta_info.get("ingredientes", [])
                 kcal_bloque_total = 0
                 for idx_i, item in enumerate(raw_ings[:3]):
-                    if isinstance(item, dict):
-                        nombre_ing = str(item.get("nombre") or "Alimento")
-                        cant_ing = str(item.get("cantidad") or "").strip()
-                        kcal_raw = item.get("kcal")
-                        if kcal_raw not in (None, ""):
-                            try:
-                                kcal_ing = int(round(float(kcal_raw) * float(st.session_state.factor_porcion_menu)))
-                            except Exception:
-                                kcal_ing = 0
-                        else:
-                            ing_key = nombre_ing.strip().lower()
-                            meta_ing = CATALOGO_INGREDIENTES.get(ing_key, {})
-                            if "kcal_ud" in meta_ing:
-                                kcal_ing = int(round(meta_ing["kcal_ud"] * meta_ing.get("base", 1) * st.session_state.factor_porcion_menu))
-                            else:
-                                kcal_ing = int(
-                                    round(
-                                        (meta_ing.get("kcal_100g", meta_ing.get("kcal_100ml", 100)) * meta_ing.get("base", 100) / 100.0)
-                                        * st.session_state.factor_porcion_menu
-                                    )
-                                )
-                        sub_txt = f"{cant_ing} · {kcal_ing} kcal" if cant_ing else f"{kcal_ing} kcal"
-                    else:
-                        nombre_ing = str(item).strip()
-                        ing_key = nombre_ing.lower()
-                        meta_ing = CATALOGO_INGREDIENTES.get(ing_key, {})
-                        if "kcal_ud" in meta_ing:
-                            kcal_ing = int(round(meta_ing["kcal_ud"] * meta_ing.get("base", 1) * st.session_state.factor_porcion_menu))
-                        else:
-                            kcal_ing = int(
-                                round(
-                                    (meta_ing.get("kcal_100g", meta_ing.get("kcal_100ml", 100)) * meta_ing.get("base", 100) / 100.0)
-                                    * st.session_state.factor_porcion_menu
-                                )
-                            )
-                        sub_txt = f"{kcal_ing} kcal"
-
+                    nombre_ing = str(item.get("nombre") or "Alimento")
+                    cant_ing = str(item.get("cantidad") or "").strip()
+                    kcal_ing = int(round(float(item.get("kcal") or 0) * float(st.session_state.factor_porcion_menu)))
+                    sub_txt = f"{cant_ing} · {kcal_ing} kcal" if cant_ing else f"{kcal_ing} kcal"
                     kcal_bloque_total += kcal_ing
                     clave_comida = f"{momento_key}_{nombre_ing}"
                     ya_marcada = clave_comida in usadas_hoy
-
                     c_txt, c_btn = st.columns([0.80, 0.20])
                     with c_txt:
-                        st.markdown(
-                            f"""
-                            <div class="olimpo-food-card" style="padding:10px 12px;margin-bottom:6px;">
-                                <div>
-                                    <div class="olimpo-food-name">{nombre_ing}</div>
-                                    <div class="olimpo-food-kcal">{sub_txt}</div>
-                                </div>
-                            </div>
-                            """,
-                            unsafe_allow_html=True,
-                        )
+                        st.markdown(f"<div class='olimpo-food-card' style='padding:10px 12px;margin-bottom:6px;'><div><div class='olimpo-food-name'>{nombre_ing}</div><div class='olimpo-food-kcal'>{sub_txt}</div></div></div>", unsafe_allow_html=True)
                     with c_btn:
-                        if st.button(
-                            "✓" if ya_marcada else "+",
-                            key=f"add_inicio_{momento_key}_{idx_i}_{fecha_iso_inicio}_{nombre_ing}",
-                            use_container_width=True,
-                        ):
+                        if st.button("✓" if ya_marcada else "+", key=f"add_inicio_{momento_key}_{idx_i}_{fecha_iso_inicio}_{nombre_ing}", use_container_width=True):
                             dia_reg = set(st.session_state.comidas_registradas.get(fecha_iso_inicio, []))
                             dia_kcal = dict(st.session_state.comidas_kcal_registradas.get(fecha_iso_inicio, {}))
                             if ya_marcada:
@@ -2213,171 +1880,73 @@ else:
                             st.session_state.comidas_registradas[fecha_iso_inicio] = list(dia_reg)
                             st.session_state.comidas_kcal_registradas[fecha_iso_inicio] = dia_kcal
                             st.rerun()
-
                 st.caption(f"Total sugerido: {kcal_bloque_total} kcal")
     elif seccion == "Menú semanal":
-        from datetime import timedelta
-
         def _es_misma_comida(entry, momento: str, titulo: str, clave: str) -> bool:
             if entry == clave:
                 return True
             if isinstance(entry, (tuple, list)) and len(entry) >= 2:
                 return str(entry[0]).upper() == momento.upper() and str(entry[1]) == titulo
-            if isinstance(entry, str):
-                return entry == clave
-            return False
-
+            return isinstance(entry, str) and entry == clave
         fecha_sel_menu = st.session_state.fecha_sel
         fecha_iso_menu = fecha_sel_menu.isoformat()
         lunes_sem = fecha_sel_menu - timedelta(days=fecha_sel_menu.weekday())
-
         dias_cortos = ["LUN", "MAR", "MIÉ", "JUE", "VIE", "SÁB", "DOM"]
-        meses_es = [
-            "enero", "febrero", "marzo", "abril", "mayo", "junio",
-            "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre",
-        ]
+        meses_es = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
         dias_es = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
-
-        franjas_menu = [
-            ("06:30", "DESAYUNO", "🌅"),
-            ("10:30", "MERIENDAS", "🥜"),
-            ("13:30", "ALMUERZO", "🍽️"),
-            ("20:00", "CENA", "🌙"),
-        ]
-
+        franjas_menu = [("06:30", "DESAYUNO", "🌅"), ("10:30", "MERIENDAS", "🥜"), ("13:30", "ALMUERZO", "🍽️"), ("20:00", "CENA", "🌙")]
         dia_reg_lista = list(st.session_state.comidas_registradas.get(fecha_iso_menu, []))
         dia_kcal_map = dict(st.session_state.comidas_kcal_registradas.get(fecha_iso_menu, {}))
-
-        # Precalcular recetas fijas del día (sin depender de comidas ya marcadas)
         recetas_dia = []
         for hora_txt, momento_key, icono_m in franjas_menu:
             receta_info = _receta_momento_dia(momento_key, fecha_sel_menu, None)
-            if isinstance(receta_info, dict):
-                titulo_receta = str(receta_info.get("titulo") or momento_key.title())
-                raw_ings = receta_info.get("ingredientes", [])
-            else:
-                titulo_receta = str(receta_info[0]) if len(receta_info) > 0 else momento_key.title()
-                raw_ings = receta_info[1] if len(receta_info) > 1 else []
+            titulo_receta = str(receta_info.get("titulo") or momento_key.title())
+            raw_ings = receta_info.get("ingredientes", [])
             clave_franja = f"{momento_key}_{titulo_receta}"
             recetas_dia.append((hora_txt, momento_key, icono_m, titulo_receta, raw_ings, clave_franja))
-
-        marcadas_hoy_menu = sum(
-            1
-            for _, m_key, _, t_rec, _, c_fran in recetas_dia
-            if any(_es_misma_comida(k, m_key, t_rec, c_fran) for k in dia_reg_lista)
-        )
+        marcadas_hoy_menu = sum(1 for _, m_key, _, t_rec, _, c_fran in recetas_dia if any(_es_misma_comida(k, m_key, t_rec, c_fran) for k in dia_reg_lista))
         pendientes_menu = max(0, len(recetas_dia) - marcadas_hoy_menu)
-
         h1, h2 = st.columns([0.65, 0.35])
         with h1:
             st.markdown("<div class='titulo-hoy'>Esta semana</div>", unsafe_allow_html=True)
         with h2:
-            st.markdown(
-                f"<div class='estado-chip' style='float:right;'>• Pendientes ({pendientes_menu})</div>",
-                unsafe_allow_html=True,
-            )
-
+            st.markdown(f"<div class='estado-chip' style='float:right;'>• Pendientes ({pendientes_menu})</div>", unsafe_allow_html=True)
         cols_sem = st.columns(7)
         for i, col_d in enumerate(cols_sem):
             d_obj = lunes_sem + timedelta(days=i)
-            es_sel = d_obj == fecha_sel_menu
-            etiqueta_d = f"{dias_cortos[i]}\n{d_obj.day}" + (" · HOY" if d_obj == date.today() else "")
             with col_d:
-                if st.button(
-                    etiqueta_d,
-                    type="primary" if es_sel else "secondary",
-                    use_container_width=True,
-                    key=f"sem_dia_{d_obj.isoformat()}",
-                ):
+                if st.button(f"{dias_cortos[i]}\n{d_obj.day}" + (" · HOY" if d_obj == date.today() else ""), type="primary" if d_obj == fecha_sel_menu else "secondary", use_container_width=True, key=f"sem_dia_{d_obj.isoformat()}"):
                     st.session_state.fecha_sel = d_obj
                     st.rerun()
-
-        st.markdown(
-            f"<div style='font-family:Cinzel,Georgia,serif;font-size:1.55rem;font-weight:800;color:#e6c478;margin:14px 0 10px 0;'>"
-            f"{dias_es[fecha_sel_menu.weekday()]}, {fecha_sel_menu.day} de {meses_es[fecha_sel_menu.month - 1]}</div>",
-            unsafe_allow_html=True,
-        )
-
+        st.markdown(f"<div style='font-family:Cinzel,Georgia,serif;font-size:1.55rem;font-weight:800;color:#f2d58b;margin:14px 0 10px 0;'>{dias_es[fecha_sel_menu.weekday()]}, {fecha_sel_menu.day} de {meses_es[fecha_sel_menu.month - 1]}</div>", unsafe_allow_html=True)
         for hora_txt, momento_key, icono_m, titulo_receta, raw_ings, clave_franja in recetas_dia:
             kcal_comida = 0
             lineas_vineta = []
             for item in raw_ings:
-                if isinstance(item, dict):
-                    nombre_i = str(item.get("nombre") or "Alimento")
-                    cant_i = str(item.get("cantidad") or "").strip()
-                    kcal_raw = item.get("kcal")
-                    if kcal_raw not in (None, ""):
-                        try:
-                            kcal_i = int(round(float(kcal_raw) * float(st.session_state.factor_porcion_menu)))
-                        except Exception:
-                            kcal_i = 0
-                    else:
-                        meta_i = CATALOGO_INGREDIENTES.get(nombre_i.strip().lower(), {})
-                        kcal_i = int(
-                            round(
-                                (meta_i.get("kcal_100g", 100) * meta_i.get("base", 100) / 100.0)
-                                * st.session_state.factor_porcion_menu
-                            )
-                        )
-                    detalle_i = f"{nombre_i} ({cant_i})" if cant_i else nombre_i
-                else:
-                    nombre_i = str(item).strip()
-                    meta_i = CATALOGO_INGREDIENTES.get(nombre_i.lower(), {})
-                    kcal_i = int(
-                        round(
-                            (meta_i.get("kcal_100g", 100) * meta_i.get("base", 100) / 100.0)
-                            * st.session_state.factor_porcion_menu
-                        )
-                    )
-                    detalle_i = nombre_i
-
+                nombre_i = str(item.get("nombre") or "Alimento")
+                cant_i = str(item.get("cantidad") or "").strip()
+                kcal_i = int(round(float(item.get("kcal") or 0) * float(st.session_state.factor_porcion_menu)))
                 kcal_comida += kcal_i
-                lineas_vineta.append(f"<li>{detalle_i} — <b>{kcal_i} kcal</b></li>")
-
-            ya_comida = any(
-                _es_misma_comida(k, momento_key, titulo_receta, clave_franja) for k in dia_reg_lista
-            )
-
+                lineas_vineta.append(f"<li>{nombre_i} ({cant_i}) — <b>{kcal_i} kcal</b></li>")
+            ya_comida = any(_es_misma_comida(k, momento_key, titulo_receta, clave_franja) for k in dia_reg_lista)
             with st.container(border=True):
                 c_info, c_chk = st.columns([0.78, 0.22])
                 with c_info:
                     marca_estado = "• Consumida" if ya_comida else "• Pendiente"
-                    st.markdown(
-                        f"<div style='display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;'>"
-                        f"<span style='font-family:Cinzel,Georgia,serif;font-weight:800;color:#e6c478;font-size:1.05rem;'>"
-                        f"{icono_m} {hora_txt} {momento_key}</span>"
-                        f"<span class='estado-chip' style='margin:0;'>{marca_estado} · {kcal_comida} kcal</span>"
-                        f"</div>"
-                        f"<div style='font-weight:800;color:#ffffff;font-size:1rem;margin-top:6px;'>{titulo_receta}</div>"
-                        f"<ul style='margin:6px 0 2px 18px;color:#ffffff;font-size:0.9rem;line-height:1.45;'>"
-                        f"{''.join(lineas_vineta)}</ul>",
-                        unsafe_allow_html=True,
-                    )
+                    st.markdown(f"<div style='display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;'><span style='font-family:Cinzel,Georgia,serif;font-weight:800;color:#f2d58b;font-size:1.05rem;'>{icono_m} {hora_txt} {momento_key}</span><span class='estado-chip' style='margin:0;'>{marca_estado} · {kcal_comida} kcal</span></div><div style='font-weight:800;color:#ffffff;font-size:1rem;margin-top:6px;'>{titulo_receta}</div><ul style='margin:6px 0 2px 18px;color:#ffffff;font-size:0.9rem;line-height:1.45;'>{''.join(lineas_vineta)}</ul>", unsafe_allow_html=True)
                 with c_chk:
                     st.write("")
-                    nuevo_estado = st.checkbox(
-                        "Comida",
-                        value=ya_comida,
-                        key=f"chk_menu_{momento_key}_{fecha_iso_menu}_{titulo_receta}",
-                    )
+                    nuevo_estado = st.checkbox("Comida", value=ya_comida, key=f"chk_menu_{momento_key}_{fecha_iso_menu}_{titulo_receta}")
                     if nuevo_estado != ya_comida:
                         if nuevo_estado:
-                            if not any(
-                                _es_misma_comida(k, momento_key, titulo_receta, clave_franja)
-                                for k in dia_reg_lista
-                            ):
+                            if not any(_es_misma_comida(k, momento_key, titulo_receta, clave_franja) for k in dia_reg_lista):
                                 dia_reg_lista.append(clave_franja)
                             dia_kcal_map[clave_franja] = kcal_comida
                         else:
-                            dia_reg_lista = [
-                                k
-                                for k in dia_reg_lista
-                                if not _es_misma_comida(k, momento_key, titulo_receta, clave_franja)
-                            ]
+                            dia_reg_lista = [k for k in dia_reg_lista if not _es_misma_comida(k, momento_key, titulo_receta, clave_franja)]
                             for k_kcal in list(dia_kcal_map.keys()):
                                 if _es_misma_comida(k_kcal, momento_key, titulo_receta, clave_franja):
                                     dia_kcal_map.pop(k_kcal, None)
-
                         st.session_state.comidas_registradas[fecha_iso_menu] = dia_reg_lista
                         st.session_state.comidas_kcal_registradas[fecha_iso_menu] = dia_kcal_map
                         st.rerun()
@@ -2386,7 +1955,6 @@ else:
         fecha_iso = st.session_state.fecha_sel.isoformat()
         ej_hoy = list(st.session_state.ejercicios_registrados.get(fecha_iso, []))
         nombres_ej_hoy = {e.get("ejercicio") for e in ej_hoy}
-
         e1, e2, e3 = st.columns([0.5, 0.25, 0.25])
         lista_rutinas = list(RUTINAS_DB.keys()) if RUTINAS_DB else ["Rutina general"]
         idx_r = lista_rutinas.index(st.session_state.rutina_activa) if st.session_state.rutina_activa in lista_rutinas else 0
@@ -2401,11 +1969,9 @@ else:
             st.write("")
             deload_act = st.checkbox("Deload", value=bool(st.session_state.modo_deload), key="ent_deload")
             st.session_state.modo_deload = deload_act
-
         datos_rutina = RUTINAS_DB.get(rut_elegida, {})
         dias_rutina = datos_rutina.get("dias", datos_rutina) if isinstance(datos_rutina, dict) else {}
         videos_usados = set()
-
         if isinstance(dias_rutina, dict) and dias_rutina:
             for grupo, items in dias_rutina.items():
                 if str(grupo).lower() in ("img", "imagen", "video", "enfoque", "periodizacion", "nivel"):
@@ -2422,7 +1988,6 @@ else:
                             metodo = it.get("metodo", "Sobrecarga progresiva")
                             kcal_ej = _estimar_kcal_ejercicio(nom_ej, series, peso_u)
                             ya_hecho = nom_ej in nombres_ej_hoy
-
                             partes_badge = []
                             if series not in (None, "", 0):
                                 partes_badge.append(f"{series} series")
@@ -2432,7 +1997,6 @@ else:
                                 partes_badge.append(str(duracion))
                             partes_badge.append(f"🔥 {kcal_ej} kcal")
                             badge_txt = " · ".join(partes_badge)
-
                             vid = _resolver_video_ejercicio(nom_ej, it, videos_usados)
                             embed_url = _youtube_embed_url(vid)
                             with st.container(border=True):
@@ -2442,21 +2006,12 @@ else:
                                     st.markdown(f"<div class='ficha-ej-reps'>🔁 {badge_txt}</div>", unsafe_allow_html=True)
                                     extra = f"Carga base: **{carga} kg** · " if carga not in (None, "") else ""
                                     st.markdown(f"{extra}Método: {metodo}")
-                                    if st.button(
-                                        "✅ Completado" if ya_hecho else "Marcar ejercicio",
-                                        key=f"ej_done_{fecha_iso}_{grupo}_{idx_ej}",
-                                        type="primary" if ya_hecho else "secondary",
-                                    ):
+                                    if st.button("✅ Completado" if ya_hecho else "Marcar ejercicio", key=f"ej_done_{fecha_iso}_{grupo}_{idx_ej}", type="primary" if ya_hecho else "secondary"):
                                         actuales_ej = [e for e in st.session_state.ejercicios_registrados.get(fecha_iso, [])]
                                         if ya_hecho:
                                             actuales_ej = [e for e in actuales_ej if e.get("ejercicio") != nom_ej]
                                         else:
-                                            actuales_ej.append({
-                                                "ejercicio": nom_ej,
-                                                "grupo": grupo,
-                                                "rutina": rut_elegida,
-                                                "kcal": kcal_ej,
-                                            })
+                                            actuales_ej.append({"ejercicio": nom_ej, "grupo": grupo, "rutina": rut_elegida, "kcal": kcal_ej})
                                         st.session_state.ejercicios_registrados[fecha_iso] = actuales_ej
                                         st.rerun()
                                 with c_der:
@@ -2465,49 +2020,139 @@ else:
                                         components.iframe(f"{embed_url}{sep}rel=0", height=195)
                                     else:
                                         st.video(vid)
-                        else:
-                            with st.container(border=True):
-                                st.write(it)
-
     elif seccion == "Lista de la compra":
         st.markdown("<div class='titulo-hoy'>LISTA DE LA COMPRA</div>", unsafe_allow_html=True)
-        lista_items = _normalizar_lista_compra(st.session_state.lista_compra)
-
+        with st.container(border=True):
+            st.markdown("<div class='cat-header-verde'>➕ Añadir comida a la lista</div>", unsafe_allow_html=True)
+            st.markdown(
+                """
+                <style>
+                .compra-lista-scope,
+                .compra-lista-scope *,
+                .compra-lista-scope [data-testid="stWidgetLabel"],
+                .compra-lista-scope [data-testid="stWidgetLabel"] p,
+                .compra-lista-scope [data-testid="stWidgetLabel"] span,
+                .compra-lista-scope [data-testid="stSelectbox"] div,
+                .compra-lista-scope [data-testid="stSelectbox"] span,
+                .compra-lista-scope [data-baseweb="select"],
+                .compra-lista-scope [data-baseweb="select"] > div,
+                .compra-lista-scope [data-baseweb="select"] > div > div,
+                .compra-lista-scope [data-baseweb="select"] [class*="value"],
+                .compra-lista-scope [data-baseweb="select"] [class*="placeholder"],
+                .compra-lista-scope [data-baseweb="select"] [class*="singleValue"],
+                .compra-lista-scope [data-testid="stNumberInput"] input,
+                .compra-lista-scope [data-testid="stNumberInput"] button,
+                .compra-lista-scope [data-testid="stNumberInput"] button svg,
+                .compra-lista-scope [data-testid="stTextInput"] input {
+                    color: #ffffff !important;
+                    -webkit-text-fill-color: #ffffff !important;
+                    opacity: 1 !important;
+                }
+                .compra-lista-scope [data-testid="stTextInput"] input::placeholder {
+                    color: #ffffff !important;
+                    -webkit-text-fill-color: #ffffff !important;
+                    opacity: 0.85 !important;
+                }
+                .compra-lista-scope [data-baseweb="select"] svg,
+                .compra-lista-scope [data-testid="stNumberInput"] svg {
+                    fill: #ffffff !important;
+                    color: #ffffff !important;
+                    opacity: 1 !important;
+                }
+                </style>
+                <div class="compra-lista-scope">
+                """,
+                unsafe_allow_html=True,
+            )
+            with st.form("form_add_alimento_compra", clear_on_submit=True):
+                a1, a2, a3, a4 = st.columns([0.42, 0.18, 0.16, 0.24])
+                with a1:
+                    alimento_nuevo = st.text_input("Comida", placeholder="Ej. Pechuga de pavo, manzana, avena...")
+                with a2:
+                    cantidad_nueva = st.number_input("Cantidad", min_value=1.0, max_value=5000.0, value=100.0, step=10.0)
+                with a3:
+                    unidad_nueva = st.selectbox("Unidad", ["g", "ml", "ud"], index=0)
+                with a4:
+                    kcal_manual = st.number_input("Calorías", min_value=0, max_value=5000, value=0, step=10)
+                agregar_btn = st.form_submit_button("Añadir a la lista", type="primary", use_container_width=True)
+            st.markdown("</div>", unsafe_allow_html=True)
+            if agregar_btn:
+                nombre_limpio = re.sub(r"\s+", " ", str(alimento_nuevo or "").strip())
+                valido, motivo_error = _es_alimento_valido(nombre_limpio)
+                if not valido:
+                    st.error(motivo_error)
+                else:
+                    perfil_comida = _buscar_cfg_ingrediente(nombre_limpio) or _detectar_perfil_comida(nombre_limpio)
+                    factor_p = _factor_porcion_persona(
+                        persona_ctx.get("peso_kg", 70.0), persona_ctx.get("estatura_cm", 170.0), persona_ctx.get("edad", 30),
+                        persona_ctx.get("sexo", "Hombre"), persona_ctx.get("objetivo", "Mantener peso"),
+                        persona_ctx.get("estrategia", "Equilibrado"), persona_ctx.get("actividad", "Moderada"),
+                    )
+                    if perfil_comida and perfil_comida.get("unidad") == "ud" and unidad_nueva == "g":
+                        cant_ajustada = max(1, round(perfil_comida.get("base", 1) * factor_p))
+                        unidad_final = "ud"
+                    elif perfil_comida and perfil_comida.get("unidad") == "ml" and unidad_nueva == "g":
+                        cant_ajustada = max(50, round((perfil_comida.get("base", 200) * factor_p) / 10) * 10)
+                        unidad_final = "ml"
+                    else:
+                        if perfil_comida and perfil_comida.get("unidad") == "g":
+                            cant_ajustada = max(10, round((float(cantidad_nueva) * (perfil_comida.get("base", 100) / 100.0) * factor_p) / 5) * 5)
+                        elif perfil_comida and perfil_comida.get("unidad") == "ud":
+                            cant_ajustada = max(1, round(float(cantidad_nueva) * factor_p))
+                        else:
+                            cant_ajustada = max(10, round(float(cantidad_nueva) * factor_p))
+                        unidad_final = unidad_nueva
+                    cant_fmt = f"{int(cant_ajustada) if float(cant_ajustada).is_integer() else round(float(cant_ajustada), 1)} {unidad_final}"
+                    kcal_calc = int(kcal_manual) if int(kcal_manual) > 0 else _calcular_kcal_alimento_libre(nombre_limpio, cant_ajustada, unidad_final)
+                    st.session_state.compra_contador += 1
+                    nuevo_item = {
+                        "id": f"custom_{st.session_state.compra_contador}_{hash(nombre_limpio.lower())}",
+                        "nombre": nombre_limpio,
+                        "cantidad": cant_fmt,
+                        "kcal": kcal_calc,
+                    }
+                    actual_lista = _normalizar_lista_compra(st.session_state.lista_compra)
+                    actual_lista.append(nuevo_item)
+                    _persistir_lista_compra(actual_lista)
+                    st.rerun()
+        lista_items = [
+            it for it in _normalizar_lista_compra(st.session_state.lista_compra)
+            if _es_alimento_valido(it["nombre"])[0]
+        ]
         if not lista_items:
-            st.markdown("<div class='aviso-estetico'>Lista vacía.</div>", unsafe_allow_html=True)
+            st.markdown("<div class='aviso-estetico'>Lista vacía. Añade solo comidas arriba para calcular su porción y calorías.</div>", unsafe_allow_html=True)
         else:
+            total_kcal_lista = 0
             borrar_id = None
             for it_p in lista_items:
                 est = _estimar_ingrediente_persona(
                     it_p["nombre"], persona_ctx,
                     cantidad_previa=it_p.get("cantidad", ""),
                     kcal_fija=it_p.get("kcal"),
-                    precio_fijo=it_p.get("precio"),
                 )
+                total_kcal_lista += int(est["kcal"])
                 with st.container(border=True):
                     p0, p1, p2 = st.columns([0.10, 0.76, 0.14])
                     with p0:
                         st.markdown(f"<img class='ing-thumb' src='{est['img']}'/>", unsafe_allow_html=True)
                     with p1:
-                        st.checkbox(f"{est['nombre']} · {est['cantidad']} · 🔥 {est['kcal']} kcal · 💵 ${est['precio']:.2f}", key=f"chk_{it_p['id']}")
+                        st.checkbox(f"{est['nombre']} · Cantidad a comer: {est['cantidad']} · 🔥 {est['kcal']} kcal", key=f"chk_{it_p['id']}")
                     with p2:
                         if st.button("🗑️", key=f"del_{it_p['id']}", use_container_width=True):
                             borrar_id = it_p["id"]
+            st.markdown(f"<div class='estado-chip'>Total estimado de la lista: {total_kcal_lista} kcal</div>", unsafe_allow_html=True)
             if borrar_id:
                 _persistir_lista_compra([x for x in lista_items if x["id"] != borrar_id])
                 st.rerun()
-
     elif seccion == "Progreso":
         st.markdown("<div class='titulo-hoy'>Progreso</div>", unsafe_allow_html=True)
         fecha_iso = st.session_state.fecha_sel.isoformat()
         mapa_kcal_comidas = dict(st.session_state.comidas_kcal_registradas.get(fecha_iso, {}))
         lista_ej_hoy = list(st.session_state.ejercicios_registrados.get(fecha_iso, []))
-
         kcal_comidas_hoy = sum(int(v) for v in mapa_kcal_comidas.values())
         kcal_ej_hoy = sum(int(x.get("kcal", 0)) for x in lista_ej_hoy)
         balance_neto = kcal_comidas_hoy - kcal_ej_hoy
         pct_meta = min(100, int(round((kcal_comidas_hoy / max(1, kcal_meta)) * 100)))
-
         with st.container():
             st.markdown("<span class='marcador-banner-verde'></span>", unsafe_allow_html=True)
             st.markdown(
@@ -2518,7 +2163,6 @@ else:
                 f"<span class='pildora-meta'>⚖️ Balance neto: <b>{balance_neto} kcal</b></span>",
                 unsafe_allow_html=True,
             )
-
         c_com, c_ej = st.columns(2)
         with c_com:
             with st.container(border=True):
@@ -2528,19 +2172,14 @@ else:
                         st.markdown(f"<span class='pildora-meta'>✅ <b>{mom_k}</b> · {kcal_k} kcal</span>", unsafe_allow_html=True)
                 else:
                     st.markdown("*Marca tus comidas en Inicio para sumar sus calorías aquí.*")
-
         with c_ej:
             with st.container(border=True):
                 st.markdown("<div class='cat-header-verde'>🏋️ Ejercicios completados</div>", unsafe_allow_html=True)
                 if lista_ej_hoy:
                     for ej_item in lista_ej_hoy:
-                        st.markdown(
-                            f"<span class='pildora-meta'>✅ <b>{ej_item.get('ejercicio')}</b> · {ej_item.get('kcal', 0)} kcal</span>",
-                            unsafe_allow_html=True,
-                        )
+                        st.markdown(f"<span class='pildora-meta'>✅ <b>{ej_item.get('ejercicio')}</b> · {ej_item.get('kcal', 0)} kcal</span>", unsafe_allow_html=True)
                 else:
                     st.markdown("*Marca tus ejercicios en Entrenamientos para registrar tu gasto.*")
-
         with st.container(border=True):
             st.markdown("<div class='cat-header-verde'>⚖️ Control de peso</div>", unsafe_allow_html=True)
             pr1, pr2, pr3 = st.columns([0.35, 0.4, 0.25])
@@ -2554,144 +2193,46 @@ else:
                 if st.button("Guardar", type="primary", use_container_width=True):
                     if st.session_state.gmail_activo:
                         guardar_registro_seguimiento({
-                            "Gmail": st.session_state.gmail_activo,
-                            "Fecha": fecha_iso,
-                            "Peso_kg": float(peso_nuevo),
-                            "Nota": nota_nueva.strip(),
+                            "Gmail": st.session_state.gmail_activo, "Fecha": fecha_iso,
+                            "Peso_kg": float(peso_nuevo), "Nota": nota_nueva.strip(),
                         })
                     st.session_state.temp_perfil = {**persona_ctx, "Peso (kg)": float(peso_nuevo)}
                     st.rerun()
-
+                sub_hist = pd.DataFrame()
             if st.session_state.gmail_activo and not df_seg.empty:
                 sub_hist = df_seg[df_seg["Gmail"].astype(str).str.strip().str.lower() == st.session_state.gmail_activo].copy()
                 if not sub_hist.empty:
                     sub_hist["Peso_kg"] = pd.to_numeric(sub_hist["Peso_kg"], errors="coerce")
                     sub_hist = sub_hist.dropna(subset=["Peso_kg"]).sort_values("Fecha")
-                    if not sub_hist.empty:
-                        df_plot = sub_hist.copy()
-if "df_plot" in locals() and df_plot is not None and not df_plot.empty and "Fecha" in df_plot:
-            df_plot["_fecha_dt"] = pd.to_datetime(df_plot["Fecha"], errors="coerce")
-            df_plot["_etiqueta"] = df_plot["_fecha_dt"].dt.strftime("%d/%m %H:%M").fillna(df_plot["Fecha"].astype(str))
-            df_bar = df_plot.groupby("_etiqueta", as_index=False, sort=False)["Peso_kg"].mean()
-
-            pesos = df_bar["Peso_kg"].dropna()
-            y_min = max(0, float(pesos.min()) - 1.5) if len(pesos) else 0
-            y_max = float(pesos.max()) + 1.5 if len(pesos) else 100
-
-            fig = go.Figure(
-                go.Bar(
-                    x=df_bar["_etiqueta"],
-                    y=df_bar["Peso_kg"],
-                    marker=dict(color="#e6c478", line=dict(color="#3d9861", width=1)),
-                    hovertemplate="<b>%{x}</b><br>Peso: %{y:.2f} kg<extra></extra>",
-                )
-            )
-            fig.update_layout(
-                paper_bgcolor="#162b1f",
-                plot_bgcolor="#102117",
-                font=dict(color="#ffffff"),
-                margin=dict(l=20, r=20, t=20, b=20),
-                height=250,
-                xaxis=dict(type="category", title="Fecha"),
-                yaxis=dict(range=[y_min, y_max], title="Peso (kg)"),
-            )
-           
-
-            # Lectura directa desde sub_hist / session_state (sin locals() para que Pylance no marque error)
-            _df_base = sub_hist if "sub_hist" in locals() and not sub_hist.empty else pd.DataFrame()
-
-            if not _df_base.empty and "Peso_kg" in _df_base.columns:
-                _pesos = pd.to_numeric(_df_base["Peso_kg"], errors="coerce")
-            else:
-                _pesos = pd.Series(dtype="float64")
-
-            _col_comidas = next(
-                (c for c in ("Kcal_comidas", "Calorias_comidas", "Kcal", "Calorias", "Calorias_consumidas", "Consumidas") if c in _df_base.columns),
-                None,
-            )
-            _col_perdidas = next(
-                (c for c in ("Kcal_perdidas", "Calorias_perdidas", "Kcal_quemadas", "Quemadas", "Calorias_quemadas", "Perdidas") if c in _df_base.columns),
-                None,
-            )
-
-            if _col_comidas:
-                _kcal_ganadas = pd.to_numeric(_df_base[_col_comidas], errors="coerce").fillna(0.0)
-            else:
-                _fallback_comidas = float(
-                    st.session_state.get("kcal_objetivo", st.session_state.get("calorias_consumidas", st.session_state.get("kcal_meta", 0))) or 0.0
-                )
-                _kcal_ganadas = pd.Series([_fallback_comidas] if len(_df_base) else [0.0], dtype="float64")
-
-            if _col_perdidas:
-                _kcal_perdidas = pd.to_numeric(_df_base[_col_perdidas], errors="coerce").fillna(0.0)
-            else:
-                _fallback_perdidas = float(
-                    st.session_state.get("kcal_quemadas", st.session_state.get("calorias_quemadas", st.session_state.get("kcal_perdidas", 0))) or 0.0
-                )
-                _kcal_perdidas = pd.Series([_fallback_perdidas] if len(_df_base) else [0.0], dtype="float64")
-
-            prom_ganadas = float(_kcal_ganadas.mean()) if len(_kcal_ganadas) else 0.0
-            prom_perdidas = float(_kcal_perdidas.mean()) if len(_kcal_perdidas) else 0.0
+            _df_base = sub_hist if not sub_hist.empty else pd.DataFrame()
+            _pesos = pd.to_numeric(_df_base["Peso_kg"], errors="coerce") if (not _df_base.empty and "Peso_kg" in _df_base.columns) else pd.Series(dtype="float64")
+            prom_ganadas = float(kcal_comidas_hoy) if kcal_comidas_hoy else float(kcal_meta)
+            prom_perdidas = float(kcal_ej_hoy)
             balance_diario = prom_ganadas - prom_perdidas
             delta_peso_mes = (balance_diario * 30.0) / 7700.0
-
-            ultimo_peso = float(_pesos.dropna().iloc[-1]) if _pesos.notna().any() else 0.0
+            ultimo_peso = float(_pesos.dropna().iloc[-1]) if _pesos.notna().any() else float(peso_u)
             peso_proyectado_mes = max(0.0, ultimo_peso + delta_peso_mes)
-
             signo_delta = "+" if delta_peso_mes >= 0 else ""
             color_delta = "#8be0ad" if delta_peso_mes >= 0 else "#f28b82"
             st.markdown(
                 f"""
-                <div style="
-                    box-sizing:border-box;
-                    width:100%;
-                    display:grid;
-                    grid-template-columns:repeat(3, minmax(0, 1fr));
-                    gap:14px;
-                    margin:14px 0 6px 0;
-                    padding:4px;
-                ">
-                    <div style="
-                        box-sizing:border-box;
-                        background:linear-gradient(180deg, #162d20 0%, #102218 100%);
-                        border:1px solid rgba(230,196,120,0.35);
-                        border-radius:14px;
-                        padding:16px 18px;
-                        text-align:center;
-                        box-shadow:0 6px 18px rgba(0,0,0,0.22);
-                    ">
-                        <div style="color:#c8d8ce; font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:0.9px;">Calorías ganadas</div>
-                        <div style="color:#e6c478; font-size:24px; font-weight:800; margin-top:6px; line-height:1.15;">{prom_ganadas:,.0f} kcal</div>
-                        <div style="color:#8ea899; font-size:12px; margin-top:5px;">Promedio por registro</div>
+                <div style="box-sizing:border-box;width:100%;display:grid;grid-template-columns:repeat(3, minmax(0, 1fr));gap:14px;margin:14px 0 6px 0;padding:4px;">
+                    <div style="background:linear-gradient(180deg, #162d20 0%, #102218 100%);border:1px solid rgba(230,196,120,0.35);border-radius:14px;padding:16px 18px;text-align:center;">
+                        <div style="color:#dbe8e0;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.9px;">Calorías ganadas</div>
+                        <div style="color:#f2d58b;font-size:24px;font-weight:800;margin-top:6px;">{prom_ganadas:,.0f} kcal</div>
+                        <div style="color:#b7cfc0;font-size:12px;margin-top:5px;">Registro actual</div>
                     </div>
-                    <div style="
-                        box-sizing:border-box;
-                        background:linear-gradient(180deg, #162d20 0%, #102218 100%);
-                        border:1px solid rgba(78,168,222,0.35);
-                        border-radius:14px;
-                        padding:16px 18px;
-                        text-align:center;
-                        box-shadow:0 6px 18px rgba(0,0,0,0.22);
-                    ">
-                        <div style="color:#c8d8ce; font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:0.9px;">Calorías perdidas</div>
-                        <div style="color:#5cb6eb; font-size:24px; font-weight:800; margin-top:6px; line-height:1.15;">{prom_perdidas:,.0f} kcal</div>
-                        <div style="color:#8ea899; font-size:12px; margin-top:5px;">Promedio por registro</div>
+                    <div style="background:linear-gradient(180deg, #162d20 0%, #102218 100%);border:1px solid rgba(78,168,222,0.35);border-radius:14px;padding:16px 18px;text-align:center;">
+                        <div style="color:#dbe8e0;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.9px;">Calorías perdidas</div>
+                        <div style="color:#7cc8f5;font-size:24px;font-weight:800;margin-top:6px;">{prom_perdidas:,.0f} kcal</div>
+                        <div style="color:#b7cfc0;font-size:12px;margin-top:5px;">Registro actual</div>
                     </div>
-                    <div style="
-                        box-sizing:border-box;
-                        background:linear-gradient(180deg, #162d20 0%, #102218 100%);
-                        border:1px solid rgba(139,224,173,0.38);
-                        border-radius:14px;
-                        padding:16px 18px;
-                        text-align:center;
-                        box-shadow:0 6px 18px rgba(0,0,0,0.22);
-                    ">
-                        <div style="color:#c8d8ce; font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:0.9px;">Peso al mes (plan)</div>
-                        <div style="color:#f3f8f5; font-size:24px; font-weight:800; margin-top:6px; line-height:1.15;">{peso_proyectado_mes:.2f} kg</div>
-                        <div style="color:{color_delta}; font-size:12px; font-weight:600; margin-top:5px;">Proyección: {signo_delta}{delta_peso_mes:.2f} kg / 30 días</div>
+                    <div style="background:linear-gradient(180deg, #162d20 0%, #102218 100%);border:1px solid rgba(139,224,173,0.38);border-radius:14px;padding:16px 18px;text-align:center;">
+                        <div style="color:#dbe8e0;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.9px;">Peso al mes (plan)</div>
+                        <div style="color:#ffffff;font-size:24px;font-weight:800;margin-top:6px;">{peso_proyectado_mes:.2f} kg</div>
+                        <div style="color:{color_delta};font-size:12px;font-weight:600;margin-top:5px;">Proyección: {signo_delta}{delta_peso_mes:.2f} kg / 30 días</div>
                     </div>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
-            
